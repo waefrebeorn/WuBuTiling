@@ -15,12 +15,26 @@ GFLOPS and its spread.
 
 Intel i7-14650HX (8 P + 8 E), single-threaded, `-O3 -march=native`, gcc 13.3, float32.
 
-**Flat tiling, 200 configurations per size** (tile shape × order, k-loop outside):
+**Flat tiling, 400 configurations per size** (tile shape × order × k-loop placement):
 
 | size | best GFLOPS | config | worst | spread |
 |---|---|---|---|---|
-| 512³ | **43.68** | 128×128×16, z | 9.23 | 4.7× |
-| 1024³ | **32.74** | 32×128×16, row | 8.50 | 3.9× |
+| 512³ | **43.18** | 16×128×16, row, k-outer | 8.75 | 4.9× |
+| 1024³ | **32.74** | 32×128×16, row, k-outer | 8.50 | 3.9× |
+
+Best of each (order, loop placement) pairing at 512³ — this is the table that killed my own
+hypothesis:
+
+| order | k-outer | tile-outer |
+|---|---|---|
+| row | **43.18** (16×128×16) | 32.11 (32×128×128) |
+| z | 43.07 (8×128×16) | 32.09 (64×128×16) |
+
+I predicted that putting the k-loop *inside* the tile walk — so a tile's C block stays resident
+and the traversal has something to influence — would give Z order its fair chance. It does not:
+tile-outer is **25 % slower** in both orders, and under it row and Z are identical to 0.06 %
+(32.11 vs 32.09). The k-outer placement is simply the better loop nest, and moving it costs
+performance without changing the answer. Z order never wins under either placement.
 
 **Three ideas were tested and two of them lost.** With the flat path allowed to pick its own
 winner *at every size* (so nothing is compared against a straw man), and the recursive path
@@ -37,9 +51,10 @@ allowed its own leaf:
 Any single hardcoded shape leaves up to 4.7× on the table for this kernel. This is the
 repo's most defensible result: not a new algorithm, a measured map.
 
-**2. Quadtree (Z) traversal: refuted.** Best by 0.1 % at 512³ (inside run-to-run noise),
-loses at 1024³. Making the experiment fairer — k-loop inside the tile walk, so a tile's C block
-is resident and the traversal has something to influence — did not rescue it.
+**2. Quadtree (Z) traversal: refuted twice.** Best by 0.3 % at 512³ (43.07 vs 43.18, inside
+run-to-run noise), loses at 1024³. The fair-play attempt above — tile-outer, the placement where
+the traversal should matter — cost 25 % and left the two orders tied to 0.06 %. No placement
+tested gives the curve anything to win.
 
 **3. Cache-oblivious recursion: refuted on this kernel.** Halving the largest dimension
 (Frigo-style, leaf size as the only knob) is uniformly 1.4–1.6× *slower* than a measured flat
