@@ -174,6 +174,29 @@ All four are reported separately on purpose: quoting only the packed-and-threade
 hide that the geometry work bought nothing, and quoting only the scalar would hide that the
 kernel, not the layout, was the bottleneck all along.
 
+## The scaling ceiling, and why it is not scheduling
+
+Marginal throughput of each added thread, tuned 6×16 path at 1024³:
+
+| threads added | GFLOPS per added thread |
+|---|---|
+| 2 → 4 | +102 |
+| 4 → 6 | +82 |
+| 6 → 8 | +40 |
+
+Throughput per thread falls by half between the first pair and the last, which is what a shared
+resource ceiling looks like, not what a load-imbalance problem looks like. Per core at 8 threads
+we retain **68 %** (95.5 GFLOPS) where MKL retains **78 %** (120.5).
+
+The most likely cause is visible in the orientation trade-off this repo already measured. Going
+from 12×8 to 6×16 halved the broadcasts (fixing the issue-limited single-thread kernel) but it
+also **doubled the B traffic per flop**: a 6×16 tile loads 16 B floats and 6 A floats per k for
+192 flops, where 12×8 loads 8 B floats and 12 A floats for the same 192. Single-threaded that
+trade is a win (141.3 vs 123.3); with eight threads all streaming the same B panel it costs
+retained throughput. That is a hypothesis consistent with both measurements, and it is labelled
+as one — the experiment that would settle it (per-thread replication of the B panel into L2, so
+each core reads it once per stage instead of once per strip) is not implemented.
+
 ## Where the remaining gap is
 
 `perf` on the tuned path (`perf_event_paranoid=4`, so this needs root), 1024³, 8 threads:
