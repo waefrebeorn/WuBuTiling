@@ -1,0 +1,140 @@
+/*
+ * wubu_tiling.c -- the tile grid, its two traversal orders, and one blocked product.
+ *
+ * The interesting part is not the arithmetic: it is that the traversal order is a knob.
+ * A GEMM visit can be described as a walk over a (tm x tn) grid of tiles, and there is no
+ * reason for that walk to be lexicographic. Z order is the quadtree walk of the same grid:
+ * split into quadrants, recurse. Tiles that are close in Z order are close in both axes,
+ * which is the property that makes a tile's working set stay resident for its successor.
+ */
+#include "wubu_tiling.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+struct wubu_tiling {
+    int           m, n, k;
+    wubu_tile_cfg cfg;
+    int           tm, tn;      /* tiles across rows, columns */
+    int           kslices;     /* ceil(k / kt) */
+};
+
+static int ceil_div(int a, int b) { return b > 0 ? (a + b - 1) / b : 0; }
+
+wubu_tiling *wubu_tiling_new(int m, int n, int k, const wubu_tile_cfg *cfg)
+{
+    if (!cfg) return NULL;
+    if (m <= 0 || n <= 0 || k <= 0) return NULL;
+    if (cfg->mt <= 0 || cfg->nt <= 0 || cfg->kt <= 0) return NULL;
+
+    wubu_tiling *t = (wubu_tiling *)calloc(1, sizeof(*t));
+    if (!t) return NULL;
+    t->m = m; t->n = n; t->k = k;
+    t->cfg = *cfg;
+    t->tm = ceil_div(m, cfg->mt);
+    t->tn = ceil_div(n, cfg->nt);
+    t->kslices = ceil_div(k, cfg->kt);
+    return t;
+}
+
+void wubu_tiling_free(wubu_tiling *t) { free(t); }
+
+int wubu_tiling_tile_count(const wubu_tiling *t) { return t ? t->tm * t->tn : 0; }
+int wubu_tiling_k_slices(const wubu_tiling *t) { return t ? t->kslices : 0; }
+const wubu_tile_cfg *wubu_tiling_cfg(const wubu_tiling *t) { return t ? &t->cfg : NULL; }
+
+/* ---- traversal orders ---------------------------------------------------- */
+
+static void z_walk(int r0, int c0, int r1, int c1, int *rows, int *cols, int *at)
+{
+    /* [r0,r1) x [c0,c1) as a half-open tile range. Split both axes until single tiles. */
+    if (r1 - r0 <= 1 && c1 - c0 <= 1) {
+        rows[*at] = r0;
+        cols[*at] = c0;
+        (*at)++;
+        return;
+    }
+    int rm = r0 + (r1 - r0) / 2;
+    int cm = c0 + (c1 - c0) / 2;
+    if (rm == r0) rm = r0 + 1;
+    if (cm == c0) cm = c0 + 1;
+    /* NW, NE, SW, SE -- the quadtree order that gives Z its locality */
+    z_walk(r0, c0, rm, cm, rows, cols, at);
+    if (c1 > cm) z_walk(r0, cm, rm, c1, rows, cols, at);
+    if (r1 > rm) z_walk(rm, c0, r1, cm, rows, cols, at);
+    if (r1 > rm && c1 > cm) z_walk(rm, cm, r1, c1, rows, cols, at);
+}
+
+int wubu_tiling_order_of(const wubu_tiling *t, int *rows, int *cols)
+{
+    if (!t || !rows || !cols) return -1;
+    const int total = t->tm * t->tn;
+    if (t->cfg.order == WUBU_ORDER_ROW) {
+        int at = 0;
+        for (int r = 0; r < t->tm; r++)
+            for (int c = 0; c < t->tn; c++) { rows[at] = r; cols[at] = c; at++; }
+        return total;
+    }
+    int at = 0;
+    z_walk(0, 0, t->tm, t->tn, rows, cols, &at);
+    return at;
+}
+
+/* ---- the product --------------------------------------------------------- */
+
+int wubu_tiling_run(wubu_tiling *t, const float *a, const float *b, float *c)
+{
+    if (!t || !a || !b || !c) return -1;
+
+    const int M = t->m, N = t->n, K = t->k;
+    const int mt = t->cfg.mt, nt = t->cfg.nt, kt = t->cfg.kt;
+    const int total = t->tm * t->tn;
+
+    int *rows = (int *)malloc((size_t)total * sizeof(int));
+    int *cols = (int *)malloc((size_t)total * sizeof(int));
+    if (!rows || !cols) { free(rows); free(cols); return -1; }
+    wubu_tiling_order_of(t, rows, cols);
+
+    memset(c, 0, (size_t)M * N * sizeof(float));
+
+    /* k-slices outer, tile walk inner: every tile is visited once per slice, and within a
+     * slice the visit order is the tunable. */
+    for (int k0 = 0; k0 < K; k0 += kt) {
+        const int k1 = (k0 + kt <= K) ? k0 + kt : K;
+        for (int idx = 0; idx < total; idx++) {
+            const int i0 = rows[idx] * mt;
+            const int j0 = cols[idx] * nt;
+            const int i1 = (i0 + mt <= M) ? i0 + mt : M;
+            const int j1 = (j0 + nt <= N) ? j0 + nt : N;
+            /* i-k-j inside the tile: for one row of A, stream a row of B and add it.
+             * The obvious i-j-k nest (dot product with stride N) measured 7.3 GFLOPS and
+             * made every tiling configuration identical -- the tile never got to matter
+             * because the strided read dominated. Keeping the j loop innermost makes both
+             * operands contiguous and turns the tile shape into the thing being measured. */
+            for (int i = i0; i < i1; i++) {
+                const float *ai = a + (size_t)i * K;
+                float *ci = c + (size_t)i * N;
+                for (int p = k0; p < k1; p++) {
+                    const float aip = ai[p];
+                    const float *bp = b + (size_t)p * N;
+                    for (int j = j0; j < j1; j++)
+                        ci[j] += aip * bp[j];
+                }
+            }
+        }
+    }
+    free(rows); free(cols);
+    return 0;
+}
+
+void wubu_tiling_reference(int m, int n, int k, const float *a, const float *b, float *c)
+{
+    memset(c, 0, (size_t)m * n * sizeof(float));
+    for (int i = 0; i < m; i++)
+        for (int p = 0; p < k; p++) {
+            const float aip = a[(size_t)i * k + p];
+            const float *bp = b + (size_t)p * n;
+            float *ci = c + (size_t)i * n;
+            for (int j = 0; j < n; j++) ci[j] += aip * bp[j];
+        }
+}
