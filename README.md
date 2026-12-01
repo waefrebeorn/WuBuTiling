@@ -34,8 +34,23 @@ Intel i7-14650HX (8 P + 8 E), gcc 13.3, `-O3 -march=native`, float32, no AVX-512
 | packed (jc→pc→ic), 8×8 tile | 119.4 | 118.9 | 112.0 | 110.7 |
 | packed 8×8 + 8 threads | 121.2 | 417.9 | 108.1 | 490.5 |
 | packed, **12×8 tile** | 123.3 | 124.1 | 117.7 | 119.1 |
-| packed 12×8 + 8 threads | — | **477.6** | — | **518.6** |
+| packed 12×8 + 8 threads | — | 477.6 | — | 518.6 |
+| **+ panel sweep (nt=256, kt=512)** | — | **708.1** | — | **726.8** |
 | **MKL sgemm, 8 threads** | — | **964.4** | — | **933.9** |
+
+**Panel sizing was 34 % of the performance, on this repo's own kernel.** Holding the kernel fixed
+and sweeping only `(nt, kt)` at 1024³ / 8 threads:
+
+| nt \ kt | 64 | 128 | 256 | 512 |
+|---|---|---|---|---|
+| 64 | 343 | 468 | 536 | 569 |
+| 128 | 454 | 566 | 601 | **632** |
+| 256 | 553 | 616 | 683 | **708** |
+| 512 | 611 | 672 | 680 | 640 |
+
+`nt=128, kt=64` — the value every earlier table in this file was measured at — is 34 % off the
+optimum. `nt=256, kt=512` wins at both sizes (708 at 1024³, 727 at 2048³). This is the repo's own
+thesis happening to its own benchmark: the configuration space dwarfs the clever idea.
 
 Read that table as the whole story of this repo:
 
@@ -54,12 +69,15 @@ peak*, because 9–24 are E-cores and hyperthreads. The same cliff the inference
 12 accumulators instead of 8 feed 12 multiply-adds from one B vector load — 123.3 vs 113.2 and
 117.7 vs 102.2 single-threaded, 477.6 vs 417.9 at 8 threads.
 
-**5. We are 50 % and 56 % of MKL.** 477.6/964.4 and 518.6/933.9. The unpinned comparison suggested
+**5. Panel sizing beats everything else tried here — including the curve.** Tuning `(nt, kt)` alone
+moved 477.6 → 708.1 at 1024³ (+48 %) and 518.6 → 726.8 at 2048³ (+40 %), with the kernel untouched.
+
+**6. We are 73 % and 78 % of MKL.** 708.1/964.4 and 726.8/933.9. The unpinned comparison suggested
 two thirds; pinning both sides showed MKL was being hurt more by migration than we were. The
 residual gap is kernel depth (MKL uses 16×6 register tiles, we use 8×8), and a work partition that
 is better than one static split over A strips.
 
-**6. The curve never won.** Z order measured 0.979–1.034 of row-major across four different
+**7. The curve never won.** Z order measured 0.979–1.034 of row-major across four different
 premises (scalar k-outer, scalar tile-outer, AVX2, packed). Cache-oblivious recursion measured
 1.4–1.6× *slower* than a measured flat tile. Both are still selectable, and the harness that
 refuted them ships with them.

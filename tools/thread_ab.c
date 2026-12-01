@@ -12,12 +12,15 @@
 #include <omp.h>
 #endif
 static double now_s(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return (double)t.tv_sec+(double)t.tv_nsec*1e-9;}
+static int g_nt = 0, g_kt = 0;
 static double bench_mode(int m,int th,int mode,const float*a,const float*b,float*c,int reps);
 static double bench(int m,int th,const float*a,const float*b,float*c,int reps){
     return bench_mode(m,th,WUBU_LOOP_PACKED_MT,a,b,c,reps);
 }
 static double bench_mode(int m,int th,int mode,const float*a,const float*b,float*c,int reps){
     wubu_tile_cfg g={8,128,64,WUBU_ORDER_ROW,(wubu_loop_order)mode};
+    if (g_nt > 0) g.nt = g_nt;
+    if (g_kt > 0) g.kt = g_kt;
 #if defined(_OPENMP)
     omp_set_num_threads(th);
 #endif
@@ -36,6 +39,8 @@ int main(int argc, char **argv){
         if(!a||!b||!c) return 1;
         for(size_t i=0;i<(size_t)s*s;i++){a[i]=(float)((int)(i*2654435761u%2001)-1000)/1000.0f;b[i]=(float)((int)(i*40503u%2001)-1000)/1000.0f;}
         const int mode = (argc >= 4) ? atoi(argv[3]) : WUBU_LOOP_PACKED_MT;
+        if (argc >= 5) g_nt = atoi(argv[4]);
+        if (argc >= 6) g_kt = atoi(argv[5]);
         double best=0; for(int t=0;t<3;t++){double g=bench_mode(s,th,mode,a,b,c,s>=2048?1:2); if(g>best)best=g;}
         printf("%.2f\n", best);
         return 0;
