@@ -8,6 +8,7 @@
  * which is the property that makes a tile's working set stay resident for its successor.
  */
 #include "wubu_tiling.h"
+#include "wubu_internal.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -137,6 +138,41 @@ int wubu_tiling_run(wubu_tiling *t, const float *a, const float *b, float *c)
     wubu_tiling_order_of(t, rows, cols);
 
     memset(c, 0, (size_t)M * N * sizeof(float));
+
+    if (t->cfg.loop == WUBU_LOOP_MICRO) {
+        /* jc -> kc -> ic: the C block for one (row strip, column panel) is reused across every
+         * k slice, so C stays resident while A and B stream. Row strips are wider than the
+         * microkernel's 8 rows so the kernel does several register blocks per call. */
+        const int mstep = 64;
+        if (t->cfg.order == WUBU_ORDER_Z) {
+            /* Same tiles, walked in Z order: finish one tile's whole k range before moving on,
+             * so the next tile is the one the curve placed next to it. This is the only
+             * configuration in the repo where the traversal gets a compute-bound kernel. */
+            for (int idx = 0; idx < total; idx++) {
+                const int i0 = rows[idx] * mstep;
+                const int j0 = cols[idx] * nt;
+                const int i1 = (i0 + mstep <= M) ? i0 + mstep : M;
+                const int j1 = (j0 + nt <= N) ? j0 + nt : N;
+                for (int k0 = 0; k0 < K; k0 += kt) {
+                    const int k1 = (k0 + kt <= K) ? k0 + kt : K;
+                    wubu_kernel_8x8(M, N, K, a, b, c, i0, i1, j0, j1, k0, k1);
+                }
+            }
+        } else {
+            for (int j0 = 0; j0 < N; j0 += nt) {
+                const int j1 = (j0 + nt <= N) ? j0 + nt : N;
+                for (int k0 = 0; k0 < K; k0 += kt) {
+                    const int k1 = (k0 + kt <= K) ? k0 + kt : K;
+                    for (int i0 = 0; i0 < M; i0 += mstep) {
+                        const int i1 = (i0 + mstep <= M) ? i0 + mstep : M;
+                        wubu_kernel_8x8(M, N, K, a, b, c, i0, i1, j0, j1, k0, k1);
+                    }
+                }
+            }
+        }
+        free(rows); free(cols);
+        return 0;
+    }
 
     if (t->cfg.loop == WUBU_LOOP_RECURSIVE) {
         const int leaf = (mt > 0) ? mt : 16;

@@ -36,7 +36,23 @@ tile-outer is **25 % slower** in both orders, and under it row and Z are identic
 (32.11 vs 32.09). The k-outer placement is simply the better loop nest, and moving it costs
 performance without changing the answer. Z order never wins under either placement.
 
-**Three ideas were tested and two of them lost.** With the flat path allowed to pick its own
+**The microkernel changes the premise, and the curve still does not win.** `WUBU_LOOP_MICRO`
+runs an 8×8 AVX2/FMA register-blocked kernel over a `jc → kc → ic` nest (`src/wubu_kernel_avx2.c`,
+no packing yet). Scalar baseline is the best flat configuration at each size:
+
+| size | scalar (16×128×16, row, k) | microkernel | gain | micro in **Z order** | z/row |
+|---|---|---|---|---|---|
+| 512³ | 39.54 | **108.74** | 2.75× | 106.47 | 0.979 |
+| 1024³ | 34.36 | **88.06** | 2.56× | 87.22 | 0.990 |
+| 2048³ | 34.09 | **81.15** | 2.38× | 83.34 | 1.027 |
+
+The third row of that table is the experiment the whole repo was built to run. With a kernel that
+is no longer memory-bound, the traversal finally has a compute-bound block to schedule — and Z
+order still returns **−2 %, −1 %, +2.7 %**, i.e. nothing that survives a repeat. That is now three
+refutations under three different premises: scalar k-outer, scalar tile-outer, and AVX2
+compute-bound.
+
+**Three ideas were tested and all three lost.** With the flat path allowed to pick its own
 winner *at every size* (so nothing is compared against a straw man), and the recursive path
 allowed its own leaf:
 
@@ -81,18 +97,24 @@ None of the three is deleted from the code. They are selectable (`WUBU_ORDER_Z`,
 - **AMD Composable Kernel** (`ck_tile` `SpaceFillingCurve`) ships SFC tensor traversal as
   production infrastructure, for the same reason.
 
-The implication is uncomfortable and worth stating: the 4× spread above is *this kernel's* spread.
-The literature's wins come from the microkernel and the data movement, not from reordering tiles.
-So the next lever is a vectorised (AVX2/FMA) leaf kernel with packing — at which point the tiling
-question should be asked again, because a kernel that is not memory-bound answers it differently.
+The implication is uncomfortable and worth stating: the 4–5× spread above is the *scalar kernel's*
+spread. The literature's wins come from the microkernel and the data movement, not from reordering
+tiles. That was a prediction when the first version of this file was written; the AVX2 kernel now
+tests it — and the prediction held for the kernel (2.4–2.75×) and failed for the curve (0% under
+either kernel). The remaining lever is **packing** (B panels into contiguous micro-panels), which
+is what turns 81–109 GFLOPS into BLAS-class throughput, and threading. Neither is claimed here.
 
 ## Honest about the kernel
 
-The kernel here is **plain C with a scalar i-k-j inner loop** — no SIMD, no threading, no
-packing. 43 GFLOPS is a floor for a C kernel of this shape, and an optimised BLAS will beat it
-by more than an order of magnitude. That is deliberate: this repo measures *tile geometry and
-traversal*, and a hand-tuned microkernel would change the thing being measured. Do not read
-these numbers as a claim about peak performance.
+Two kernels ship. The **scalar** i-k-j nest is the baseline every tiling claim is measured
+against, and it is memory-bound: 34–44 GFLOPS, which is a floor for a C kernel of this shape. The
+**AVX2 microkernel** (`wubu_kernel_8x8`, 8 rows × 8 columns held in registers) reaches 81–109
+GFLOPS — still far from an optimised BLAS, because there is **no packing and no threading**, and
+packing is where a real BLAS gets the rest.
+
+Both are reported separately on purpose: quoting only the microkernel would compare tilings under
+a premise the repo never justified, and quoting only the scalar would hide that the kernel, not
+the geometry, was the bottleneck all along.
 
 ## Reproduce
 

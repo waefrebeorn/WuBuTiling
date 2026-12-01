@@ -66,7 +66,7 @@ int main(int argc, char **argv)
     static const int dims[] = { 8, 16, 32, 64, 128 };
     static const int kts[] = { 16, 32, 64, 128 };
     const int nd = (int)(sizeof dims / sizeof *dims), nk = (int)(sizeof kts / sizeof *kts);
-    const int total = nd * nd * nk * 2 * 3;
+    const int total = nd * nd * nk * 2 * 4;
 
     result *rs = (result *)malloc((size_t)total * sizeof(result));
     if (!rs) return 1;
@@ -79,7 +79,7 @@ int main(int argc, char **argv)
         for (int b1 = 0; b1 < nd; b1++)
             for (int c1 = 0; c1 < nk; c1++)
                 for (int o = 0; o < 2; o++)
-                for (int l = 0; l < 3; l++) {
+                for (int l = 0; l < 4; l++) {
                     wubu_tile_cfg cfg = { dims[a1], dims[b1], kts[c1], (wubu_tile_order)o,
                                           (wubu_loop_order)l };
                     double g = 0.0;
@@ -103,7 +103,8 @@ int main(int argc, char **argv)
             printf("%d,%d,%d,%s,%s,%.3f,%d\n", rs[i].cfg.mt, rs[i].cfg.nt, rs[i].cfg.kt,
                    rs[i].cfg.order == WUBU_ORDER_Z ? "z" : "row",
                    rs[i].cfg.loop == WUBU_LOOP_TILE_OUTER ? "tile" :
-                   rs[i].cfg.loop == WUBU_LOOP_RECURSIVE ? "rec" : "k", rs[i].gflops, size);
+                   rs[i].cfg.loop == WUBU_LOOP_RECURSIVE ? "rec" :
+                   rs[i].cfg.loop == WUBU_LOOP_MICRO ? "micro" : "k", rs[i].gflops, size);
         free((void *)a); free((void *)b); free(c); free(rs);
         return 0;
     }
@@ -114,20 +115,22 @@ int main(int argc, char **argv)
         printf("%-6d %-6d %-5d %-5s %-5s %10.2f\n", rs[i].cfg.mt, rs[i].cfg.nt, rs[i].cfg.kt,
                rs[i].cfg.order == WUBU_ORDER_Z ? "z" : "row",
                rs[i].cfg.loop == WUBU_LOOP_TILE_OUTER ? "tile" :
-               rs[i].cfg.loop == WUBU_LOOP_RECURSIVE ? "rec" : "k", rs[i].gflops);
+               rs[i].cfg.loop == WUBU_LOOP_RECURSIVE ? "rec" :
+               rs[i].cfg.loop == WUBU_LOOP_MICRO ? "micro" : "k", rs[i].gflops);
     printf("...\n");
     const result *worst = &rs[total - 1];
     printf("%-6d %-6d %-5d %-5s %-5s %10.2f   <- worst\n", worst->cfg.mt, worst->cfg.nt,
            worst->cfg.kt, worst->cfg.order == WUBU_ORDER_Z ? "z" : "row",
            worst->cfg.loop == WUBU_LOOP_TILE_OUTER ? "tile" :
-           worst->cfg.loop == WUBU_LOOP_RECURSIVE ? "rec" : "k", worst->gflops);
+           worst->cfg.loop == WUBU_LOOP_RECURSIVE ? "rec" :
+           worst->cfg.loop == WUBU_LOOP_MICRO ? "micro" : "k", worst->gflops);
 
     /* best of each (order, loop) pairing, over all shapes: does traversal matter at all? */
     {
-        const char *on[2] = { "row", "z" }, *ln[3] = { "k-outer", "tile-outer", "recursive" };
+        const char *on[2] = { "row", "z" }, *ln[4] = { "k-outer", "tile-outer", "recursive", "microkernel" };
         printf("\nbest per (order, loop placement):\n");
         for (int o = 0; o < 2; o++)
-            for (int l = 0; l < 3; l++) {
+            for (int l = 0; l < 4; l++) {
                 double best = 0.0; int bm = 0, bn = 0, bk = 0;
                 for (int i = 0; i < total; i++)
                     if ((int)rs[i].cfg.order == o && (int)rs[i].cfg.loop == l && rs[i].gflops > best) {

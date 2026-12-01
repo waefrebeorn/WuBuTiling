@@ -43,7 +43,8 @@ typedef enum {
 typedef enum {
     WUBU_LOOP_K_OUTER    = 0,   /* for each k-slice: visit every tile */
     WUBU_LOOP_TILE_OUTER = 1,   /* for each tile: consume every k-slice */
-    WUBU_LOOP_RECURSIVE  = 2    /* cache-oblivious: halve the largest dimension, recurse */
+    WUBU_LOOP_RECURSIVE  = 2,   /* cache-oblivious: halve the largest dimension, recurse */
+    WUBU_LOOP_MICRO      = 3    /* register-blocked AVX2 microkernel over a jc/kc/ic nest */
 } wubu_loop_order;
 
 typedef struct {
