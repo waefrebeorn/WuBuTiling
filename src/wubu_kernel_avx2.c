@@ -185,6 +185,69 @@ void wubu_kernel_12x8_packed(int N, int kc, int ldb, const float *restrict ap,
     }
 }
 
+
+/* ---- 6x16 variant -------------------------------------------------------- */
+/* BLIS orientation: six rows, sixteen columns. Twelve accumulators (six rows times two vectors),
+ * but only SIX broadcasts per k instead of twelve -- so the inner loop is 12 FMAs against 8
+ * non-FMA ops rather than 12 against 13. That ratio, not locality, is what the profile says limits
+ * this kernel. A strip is six rows laid out [p][6]. */
+void wubu_kernel_6x16_packed(int N, int kc, int ldb, const float *restrict ap,
+                             const float *restrict bp, float *restrict c,
+                             int i0, int i1, int jc0, int width)
+{
+    const int rows = i1 - i0;
+    for (int jj = 0; jj + 16 <= width; jj += 16) {
+        const int j = jc0 + jj;
+#define LD(R) (rows > (R) ? _mm256_loadu_ps(c + (size_t)(i0 + (R)) * N + j) : _mm256_setzero_ps())
+#define LDH(R) (rows > (R) ? _mm256_loadu_ps(c + (size_t)(i0 + (R)) * N + j + 8) : _mm256_setzero_ps())
+        __m256 l0 = LD(0), l1 = LD(1), l2 = LD(2), l3 = LD(3), l4 = LD(4), l5 = LD(5);
+        __m256 h0 = LDH(0), h1 = LDH(1), h2 = LDH(2), h3 = LDH(3), h4 = LDH(4), h5 = LDH(5);
+#undef LD
+#undef LDH
+        for (int p = 0; p < kc; p++) {
+            const float *app = ap + (size_t)p * 6;
+            const float *brow = bp + (size_t)p * ldb + jj;
+            const __m256 bl = _mm256_loadu_ps(brow);
+            const __m256 bh = _mm256_loadu_ps(brow + 8);
+            __m256 av;
+            av = _mm256_broadcast_ss(app + 0); l0 = _mm256_fmadd_ps(av, bl, l0); h0 = _mm256_fmadd_ps(av, bh, h0);
+            av = _mm256_broadcast_ss(app + 1); l1 = _mm256_fmadd_ps(av, bl, l1); h1 = _mm256_fmadd_ps(av, bh, h1);
+            av = _mm256_broadcast_ss(app + 2); l2 = _mm256_fmadd_ps(av, bl, l2); h2 = _mm256_fmadd_ps(av, bh, h2);
+            av = _mm256_broadcast_ss(app + 3); l3 = _mm256_fmadd_ps(av, bl, l3); h3 = _mm256_fmadd_ps(av, bh, h3);
+            av = _mm256_broadcast_ss(app + 4); l4 = _mm256_fmadd_ps(av, bl, l4); h4 = _mm256_fmadd_ps(av, bh, h4);
+            av = _mm256_broadcast_ss(app + 5); l5 = _mm256_fmadd_ps(av, bl, l5); h5 = _mm256_fmadd_ps(av, bh, h5);
+        }
+#define ST(R, V)  do { if (rows > (R)) _mm256_storeu_ps(c + (size_t)(i0 + (R)) * N + j, (V)); } while (0)
+        /* the high half of each row lands at j+8 -- storing it at j (as a first attempt did)
+         * silently overwrote the low half and left columns 8..15 untouched, which the gate caught
+         * as 54 value failures while the timing looked like a 15% win */
+#define STH(R, V) do { if (rows > (R)) _mm256_storeu_ps(c + (size_t)(i0 + (R)) * N + j + 8, (V)); } while (0)
+        ST(0, l0);  ST(1, l1);  ST(2, l2);  ST(3, l3);  ST(4, l4);  ST(5, l5);
+        STH(0, h0); STH(1, h1); STH(2, h2); STH(3, h3); STH(4, h4); STH(5, h5);
+#undef ST
+#undef STH
+    }
+    /* 8-wide remainder, then scalar */
+    for (int jj = width & ~15; jj + 8 <= width; jj += 8) {
+        const int j = jc0 + jj;
+        for (int r = 0; r < rows; r++) {
+            __m256 acc = _mm256_loadu_ps(c + (size_t)(i0 + r) * N + j);
+            for (int p = 0; p < kc; p++)
+                acc = _mm256_fmadd_ps(_mm256_broadcast_ss(ap + (size_t)p * 6 + r),
+                                      _mm256_loadu_ps(bp + (size_t)p * ldb + jj), acc);
+            _mm256_storeu_ps(c + (size_t)(i0 + r) * N + j, acc);
+        }
+    }
+    for (int jj = width & ~7; jj < width; jj++) {
+        const int j = jc0 + jj;
+        for (int r = 0; r < rows; r++) {
+            float acc = c[(size_t)(i0 + r) * N + j];
+            for (int p = 0; p < kc; p++) acc += ap[(size_t)p * 6 + r] * bp[(size_t)p * ldb + jj];
+            c[(size_t)(i0 + r) * N + j] = acc;
+        }
+    }
+}
+
 #else
 
 /* Built without -march that includes AVX2: say so loudly rather than silently measuring the
@@ -222,6 +285,18 @@ void wubu_kernel_12x8_packed(int N, int kc, int ldb, const float *ap, const floa
             float acc = c[(size_t)i * N + jc0 + jj];
             for (int p = 0; p < kc; p++)
                 acc += ap[(size_t)p * 12 + (i - i0)] * bp[(size_t)p * ldb + jj];
+            c[(size_t)i * N + jc0 + jj] = acc;
+        }
+}
+
+void wubu_kernel_6x16_packed(int N, int kc, int ldb, const float *ap, const float *bp,
+                             float *c, int i0, int i1, int jc0, int width)
+{
+    for (int i = i0; i < i1; i++)
+        for (int jj = 0; jj < width; jj++) {
+            float acc = c[(size_t)i * N + jc0 + jj];
+            for (int p = 0; p < kc; p++)
+                acc += ap[(size_t)p * 6 + (i - i0)] * bp[(size_t)p * ldb + jj];
             c[(size_t)i * N + jc0 + jj] = acc;
         }
 }

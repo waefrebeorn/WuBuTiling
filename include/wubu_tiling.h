@@ -48,7 +48,8 @@ typedef enum {
     WUBU_LOOP_PACKED     = 4,   /* same kernel reading an A strip packed as [p][8] */
     WUBU_LOOP_PACKED_MT  = 5,   /* packed, with A strips spread across OpenMP threads */
     WUBU_LOOP_PACKED12   = 6,   /* packed with a 12x8 register tile instead of 8x8 */
-    WUBU_LOOP_PACKED12_MT = 7   /* 12x8 tile, A strips spread across OpenMP threads */
+    WUBU_LOOP_PACKED12_MT = 7,  /* 12x8 tile, A strips spread across OpenMP threads */
+    WUBU_LOOP_PACKED6_MT  = 8   /* 6x16 tile (BLIS orientation), threaded */
 } wubu_loop_order;
 
 typedef struct {

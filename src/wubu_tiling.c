@@ -144,7 +144,8 @@ int wubu_tiling_run(wubu_tiling *t, const float *a, const float *b, float *c)
     memset(c, 0, (size_t)M * N * sizeof(float));
 
     if (t->cfg.loop == WUBU_LOOP_PACKED || t->cfg.loop == WUBU_LOOP_PACKED_MT ||
-        t->cfg.loop == WUBU_LOOP_PACKED12 || t->cfg.loop == WUBU_LOOP_PACKED12_MT) {
+        t->cfg.loop == WUBU_LOOP_PACKED12 || t->cfg.loop == WUBU_LOOP_PACKED12_MT ||
+        t->cfg.loop == WUBU_LOOP_PACKED6_MT) {
         /* BLIS-shaped nest: jc -> pc -> ic. A column panel of B is packed for one k slice and
          * stays resident while every 8-row strip of A streams through it. Two earlier shapes
          * were measured and both lost: i-outer/j-inner re-read all of B per A strip (0.58-0.81x
@@ -157,8 +158,10 @@ int wubu_tiling_run(wubu_tiling *t, const float *a, const float *b, float *c)
          * produces plausible numbers most of the time, which is the worst kind of bug. */
         const int ldb = nt, kc = kt;
         const int wide = (t->cfg.loop == WUBU_LOOP_PACKED12 || t->cfg.loop == WUBU_LOOP_PACKED12_MT);
-        const int strip = wide ? 12 : 8;
-        const int mt_on = (t->cfg.loop == WUBU_LOOP_PACKED_MT || t->cfg.loop == WUBU_LOOP_PACKED12_MT);
+        const int six = (t->cfg.loop == WUBU_LOOP_PACKED6_MT);
+        const int strip = six ? 6 : (wide ? 12 : 8);
+        const int mt_on = (t->cfg.loop == WUBU_LOOP_PACKED_MT || t->cfg.loop == WUBU_LOOP_PACKED12_MT ||
+                           t->cfg.loop == WUBU_LOOP_PACKED6_MT);
         int nthreads = 1;
 #if defined(_OPENMP)
         if (mt_on) nthreads = omp_get_max_threads();
@@ -208,7 +211,9 @@ int wubu_tiling_run(wubu_tiling *t, const float *a, const float *b, float *c)
                         for (int r = 0; r < strip; r++)
                             ap[(size_t)p * strip + r] =
                                 (r < nrows) ? a[(size_t)(i0 + r) * K + k0 + p] : 0.0f;
-                    if (wide)
+                    if (six)
+                        wubu_kernel_6x16_packed(N, this_kc, ldb, ap, bp, c, i0, i1, j0, width);
+                    else if (wide)
                         wubu_kernel_12x8_packed(N, this_kc, ldb, ap, bp, c, i0, i1, j0, width);
                     else
                         wubu_kernel_8x8_packed(N, this_kc, ldb, ap, bp, c, i0, i1, j0, width);

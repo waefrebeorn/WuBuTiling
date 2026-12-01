@@ -17,4 +17,8 @@ void wubu_kernel_8x8_packed(int N, int kc, int ldb, const float *ap, const float
 void wubu_kernel_12x8_packed(int N, int kc, int ldb, const float *ap, const float *bp,
                              float *c, int i0, int i1, int jc0, int width);
 
+/* 6x16 variant (BLIS orientation): six rows x sixteen columns, six broadcasts per k. */
+void wubu_kernel_6x16_packed(int N, int kc, int ldb, const float *ap, const float *bp,
+                             float *c, int i0, int i1, int jc0, int width);
+
 #endif
