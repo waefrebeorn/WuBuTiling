@@ -79,6 +79,62 @@ void wubu_kernel_8x8(int M, int N, int K, const float *restrict a,
     }
 }
 
+
+/* ---- packed variant ------------------------------------------------------ */
+
+/* Contract: `ap` is ONE strip of up to 8 rows, laid out [p][8] over the full K, so the eight
+ * broadcasts for a given p come from a single 32-byte line instead of eight lines that are K
+ * floats apart. The strip's rows are i0..i1 (i1-i0 <= 8) and rows beyond that are read from the
+ * padded buffer but never stored. Running the whole K in one call also keeps the accumulators in
+ * registers from first slice to last: C is loaded and stored once per 8x8 block instead of once
+ * per k slice, which is what the un-packed path was paying for. */
+void wubu_kernel_8x8_packed(int N, int kc, int ldb, const float *restrict ap,
+                            const float *restrict bp, float *restrict c,
+                            int i0, int i1, int jc0, int width)
+{
+    const int rows = i1 - i0;
+    for (int jj = 0; jj + 8 <= width; jj += 8) {
+        const int j = jc0 + jj;
+        __m256 acc0 = rows > 0 ? _mm256_loadu_ps(c + (size_t)(i0 + 0) * N + j) : _mm256_setzero_ps();
+        __m256 acc1 = rows > 1 ? _mm256_loadu_ps(c + (size_t)(i0 + 1) * N + j) : _mm256_setzero_ps();
+        __m256 acc2 = rows > 2 ? _mm256_loadu_ps(c + (size_t)(i0 + 2) * N + j) : _mm256_setzero_ps();
+        __m256 acc3 = rows > 3 ? _mm256_loadu_ps(c + (size_t)(i0 + 3) * N + j) : _mm256_setzero_ps();
+        __m256 acc4 = rows > 4 ? _mm256_loadu_ps(c + (size_t)(i0 + 4) * N + j) : _mm256_setzero_ps();
+        __m256 acc5 = rows > 5 ? _mm256_loadu_ps(c + (size_t)(i0 + 5) * N + j) : _mm256_setzero_ps();
+        __m256 acc6 = rows > 6 ? _mm256_loadu_ps(c + (size_t)(i0 + 6) * N + j) : _mm256_setzero_ps();
+        __m256 acc7 = rows > 7 ? _mm256_loadu_ps(c + (size_t)(i0 + 7) * N + j) : _mm256_setzero_ps();
+        for (int p = 0; p < kc; p++) {
+            const float *app = ap + (size_t)p * 8;
+            const __m256 bv = _mm256_loadu_ps(bp + (size_t)p * ldb + jj);
+            acc0 = _mm256_fmadd_ps(_mm256_broadcast_ss(app + 0), bv, acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_broadcast_ss(app + 1), bv, acc1);
+            acc2 = _mm256_fmadd_ps(_mm256_broadcast_ss(app + 2), bv, acc2);
+            acc3 = _mm256_fmadd_ps(_mm256_broadcast_ss(app + 3), bv, acc3);
+            acc4 = _mm256_fmadd_ps(_mm256_broadcast_ss(app + 4), bv, acc4);
+            acc5 = _mm256_fmadd_ps(_mm256_broadcast_ss(app + 5), bv, acc5);
+            acc6 = _mm256_fmadd_ps(_mm256_broadcast_ss(app + 6), bv, acc6);
+            acc7 = _mm256_fmadd_ps(_mm256_broadcast_ss(app + 7), bv, acc7);
+        }
+        if (rows > 0) _mm256_storeu_ps(c + (size_t)(i0 + 0) * N + j, acc0);
+        if (rows > 1) _mm256_storeu_ps(c + (size_t)(i0 + 1) * N + j, acc1);
+        if (rows > 2) _mm256_storeu_ps(c + (size_t)(i0 + 2) * N + j, acc2);
+        if (rows > 3) _mm256_storeu_ps(c + (size_t)(i0 + 3) * N + j, acc3);
+        if (rows > 4) _mm256_storeu_ps(c + (size_t)(i0 + 4) * N + j, acc4);
+        if (rows > 5) _mm256_storeu_ps(c + (size_t)(i0 + 5) * N + j, acc5);
+        if (rows > 6) _mm256_storeu_ps(c + (size_t)(i0 + 6) * N + j, acc6);
+        if (rows > 7) _mm256_storeu_ps(c + (size_t)(i0 + 7) * N + j, acc7);
+    }
+    for (int jj = width & ~7; jj < width; jj++) {
+        const int j = jc0 + jj;
+        for (int r = 0; r < rows; r++) {
+            float acc = c[(size_t)(i0 + r) * N + j];
+            for (int p = 0; p < kc; p++)
+                acc += ap[(size_t)p * 8 + r] * bp[(size_t)p * ldb + jj];
+            c[(size_t)(i0 + r) * N + j] = acc;
+        }
+    }
+}
+
 #else
 
 /* Built without -march that includes AVX2: say so loudly rather than silently measuring the
@@ -94,6 +150,18 @@ void wubu_kernel_8x8(int M, int N, int K, const float *a, const float *b, float 
             c[(size_t)i * N + j] = acc;
         }
     }
+}
+
+void wubu_kernel_8x8_packed(int N, int kc, int ldb, const float *ap, const float *bp,
+                            float *c, int i0, int i1, int jc0, int width)
+{
+    for (int i = i0; i < i1; i++)
+        for (int jj = 0; jj < width; jj++) {
+            float acc = c[(size_t)i * N + jc0 + jj];
+            for (int p = 0; p < kc; p++)
+                acc += ap[(size_t)p * 8 + (i - i0)] * bp[(size_t)p * ldb + jj];
+            c[(size_t)i * N + jc0 + jj] = acc;
+        }
 }
 
 #endif

@@ -39,7 +39,15 @@ int main(void){
         double gz=bench(s,&mz,a,b,c,reps);
         printf("%-6d %-22s %8.2f %-18s %8.2f %6.2fx  (z-order %.2f, z/row %.3f)\n",s,
                "16x128x16 row k",gs,"",gm,gm>0?gm/gs:0,gz,gm>0?gz/gm:0);
-        printf("       micro config: nt=%d kt=%d\n",wnt,wkt);
+        /* packed path over the same column-panel widths */
+        double gp=0; int pnt=0;
+        for(int q=0;q<4;q++){
+            wubu_tile_cfg pc={8,nts[q],64,WUBU_ORDER_ROW,WUBU_LOOP_PACKED};
+            double g=bench(s,&pc,a,b,c,reps);
+            if(g>gp){gp=g;pnt=nts[q];}
+        }
+        printf("       micro nt=%d kt=%d   packed nt=%d -> %.2f GFLOPS (packed/micro %.2fx)\n",
+               wnt,wkt,pnt,gp,gm>0?gp/gm:0);
         free(a);free(b);free(c);
     }
     return 0;

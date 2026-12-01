@@ -8,4 +8,9 @@
 void wubu_kernel_8x8(int M, int N, int K, const float *a, const float *b, float *c,
                      int i0, int i1, int j0, int j1, int k0, int k1);
 
+/* Packed variant: ap holds the A strip as [p][8] over the full K, so each p serves eight
+ * broadcasts from one line and the C accumulators live in registers for the whole product. */
+void wubu_kernel_8x8_packed(int N, int kc, int ldb, const float *ap, const float *bp,
+                            float *c, int i0, int i1, int jc0, int width);
+
 #endif

@@ -139,6 +139,41 @@ int wubu_tiling_run(wubu_tiling *t, const float *a, const float *b, float *c)
 
     memset(c, 0, (size_t)M * N * sizeof(float));
 
+    if (t->cfg.loop == WUBU_LOOP_PACKED) {
+        /* BLIS-shaped nest: jc -> pc -> ic. A column panel of B is packed for one k slice and
+         * stays resident while every 8-row strip of A streams through it. Two earlier shapes
+         * were measured and both lost: i-outer/j-inner re-read all of B per A strip (0.58-0.81x
+         * of the plain microkernel), and packing the whole K at once lost at 512^3 because the
+         * panel then exceeded what the slice loop wants to keep resident. */
+        const int ldb = nt, kc = kt;
+        float *bp = (float *)malloc((size_t)ldb * kc * sizeof(float));
+        float *ap = (float *)malloc((size_t)8 * kc * sizeof(float));
+        if (!bp || !ap) { free(bp); free(ap); free(rows); free(cols); return -1; }
+        for (int j0 = 0; j0 < N; j0 += nt) {
+            const int width = (j0 + nt <= N) ? nt : (N - j0);
+            for (int k0 = 0; k0 < K; k0 += kc) {
+                const int this_kc = (k0 + kc <= K) ? kc : (K - k0);
+                for (int p = 0; p < this_kc; p++) {
+                    const float *src = b + (size_t)(k0 + p) * N + j0;
+                    float *dst = bp + (size_t)p * ldb;
+                    for (int jj = 0; jj < width; jj++) dst[jj] = src[jj];
+                    for (int jj = width; jj < ldb; jj++) dst[jj] = 0.0f;
+                }
+                for (int i0 = 0; i0 < M; i0 += 8) {
+                    const int i1 = (i0 + 8 <= M) ? i0 + 8 : M;
+                    const int nrows = i1 - i0;
+                    for (int p = 0; p < this_kc; p++)
+                        for (int r = 0; r < 8; r++)
+                            ap[(size_t)p * 8 + r] =
+                                (r < nrows) ? a[(size_t)(i0 + r) * K + k0 + p] : 0.0f;
+                    wubu_kernel_8x8_packed(N, this_kc, ldb, ap, bp, c, i0, i1, j0, width);
+                }
+            }
+        }
+        free(bp); free(ap); free(rows); free(cols);
+        return 0;
+    }
+
     if (t->cfg.loop == WUBU_LOOP_MICRO) {
         /* jc -> kc -> ic: the C block for one (row strip, column panel) is reused across every
          * k slice, so C stays resident while A and B stream. Row strips are wider than the

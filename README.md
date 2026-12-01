@@ -52,6 +52,21 @@ order still returns **−2 %, −1 %, +2.7 %**, i.e. nothing that survives a rep
 refutations under three different premises: scalar k-outer, scalar tile-outer, and AVX2
 compute-bound.
 
+**Packing is what finally pays.** `WUBU_LOOP_PACKED` runs a BLIS-shaped `jc → pc → ic` nest with
+a packed B panel and a packed 8-row A strip:
+
+| size | scalar | microkernel | **packed** | packed/scalar | packed/micro |
+|---|---|---|---|---|---|
+| 512³ | 38.24 | 108.28 | **120.06** | 3.14× | 1.11× |
+| 1024³ | 33.47 | 88.32 | **116.53** | 3.48× | 1.32× |
+| 2048³ | 33.72 | 80.58 | **109.22** | 3.24× | 1.36× |
+
+Two attempts died on the way there and both are kept in the code's comments, because each was a
+plausible shape that arithmetic rejected: `i`-outer/`j`-inner packing re-read **all of B once per
+8-row A strip** (M/8 passes — 0.58× of the plain microkernel), and packing the **whole K** at once
+lost at 512³ (0.87×) because the panel stopped fitting what the slice loop wants resident. Only
+`jc → pc → ic`, with the panel sized by `kc`, wins at every size.
+
 **Three ideas were tested and all three lost.** With the flat path allowed to pick its own
 winner *at every size* (so nothing is compared against a straw man), and the recursive path
 allowed its own leaf:
@@ -106,11 +121,12 @@ is what turns 81–109 GFLOPS into BLAS-class throughput, and threading. Neither
 
 ## Honest about the kernel
 
-Two kernels ship. The **scalar** i-k-j nest is the baseline every tiling claim is measured
+Three kernels ship. The **scalar** i-k-j nest is the baseline every tiling claim is measured
 against, and it is memory-bound: 34–44 GFLOPS, which is a floor for a C kernel of this shape. The
-**AVX2 microkernel** (`wubu_kernel_8x8`, 8 rows × 8 columns held in registers) reaches 81–109
-GFLOPS — still far from an optimised BLAS, because there is **no packing and no threading**, and
-packing is where a real BLAS gets the rest.
+**packed AVX2 kernel** (`wubu_kernel_8x8_packed`, 8 rows × 8 columns in registers, packed A strip
+and packed B panel) reaches **109–120 GFLOPS**, 3.1–3.5× the scalar path. It is still single
+threaded and still an order of magnitude off an optimised BLAS on this CPU, which runs 16 threads
+and a hand-tuned kernel; threading is the next lever and is not claimed here.
 
 Both are reported separately on purpose: quoting only the microkernel would compare tilings under
 a premise the repo never justified, and quoting only the scalar would hide that the kernel, not

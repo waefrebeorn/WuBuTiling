@@ -50,7 +50,7 @@ int main(void)
         for (size_t t = 0; t < sizeof mtv / sizeof *mtv; t++)
             for (size_t q = 0; q < sizeof ktv / sizeof *ktv; q++)
                 for (int order = 0; order < 2; order++)
-                for (int loop = 0; loop < 4; loop++) {
+                for (int loop = 0; loop < 5; loop++) {
                     wubu_tile_cfg cfg = { mtv[t], mtv[t], ktv[q], (wubu_tile_order)order,
                                           (wubu_loop_order)loop };
                     wubu_tiling *til = wubu_tiling_new(m, n, k, &cfg);
