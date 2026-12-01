@@ -36,11 +36,11 @@ Intel i7-14650HX (8 P + 8 E), gcc 13.3, `-O3 -march=native`, float32, no AVX-512
 | packed, **12×8 tile** | 123.3 | 124.1 | 117.7 | 119.1 |
 | packed 12×8 + 8 threads | — | 477.6 | — | 518.6 |
 | packed 12×8 + 8 threads, swept (nt=256, kt=512) | — | 668 | — | 630–700 |
-| **packed 6×16 + 8 threads, swept** | — | **711** | — | **745** |
+| **packed 6×16 + 8 threads, swept** | **141.3** | **719** | **137.3** | **751** |
 | **MKL sgemm, 8 threads** | — | **964.4** | — | **933.9** |
 
 **Panel sizing was 34 % of the performance, on this repo's own kernel.** Holding the kernel fixed
-and sweeping only `(nt, kt)` at 1024³ / 8 threads:
+and sweeping only `(nt, kt)` at 1024³ / 8 threads (12×8 kernel):
 
 | nt \ kt | 64 | 128 | 256 | 512 |
 |---|---|---|---|---|
@@ -50,8 +50,25 @@ and sweeping only `(nt, kt)` at 1024³ / 8 threads:
 | 512 | 611 | 672 | 680 | 640 |
 
 `nt=128, kt=64` — the value every earlier table in this file was measured at — is 34 % off the
-optimum. `nt=256, kt=512` wins at both sizes (708 at 1024³, 727 at 2048³). This is the repo's own
-thesis happening to its own benchmark: the configuration space dwarfs the clever idea.
+optimum. The optimum then **moved when the kernel changed**, which is why it is re-swept rather
+than inherited (6×16 kernel, 8 threads):
+
+| nt \ kt | 128 | 256 | 512 | 1024 |
+|---|---|---|---|---|
+| 128 | 555 | 619 | 664 | 669 |
+| 256 | 659 | 701 | 718 | 714 |
+| 512 | 711 | 725 | **731** | 498 |
+
+`nt=256, kt=512` is within noise of the best at 1024³ and clearly best at 2048³ (765), so that is
+the documented default. Thread sweep at that config (1024³, pinned, two rounds each):
+
+| threads | 2 | 4 | 6 | **8** | 10 | 12 | 16 |
+|---|---|---|---|---|---|---|---|
+| round 1 | 266 | 470 | 633 | **714** | 490 | 509 | 454 |
+| round 2 | 271 | 484 | 627 | **719** | 466 | 503 | 528 |
+
+Eight threads is the peak and the cliff past it is sharp — 10 threads loses 30 %. Single thread
+runs 141.3 (1024³) and 137.3 (2048³), so 8 threads is **5.1–5.5×**, i.e. ~70 % parallel efficiency.
 
 Read that table as the whole story of this repo:
 
@@ -80,7 +97,7 @@ address as the low half, so columns 8–15 were never written. The gate caught i
 failures, and the numbers above are from after the fix. (A fast wrong kernel is a benchmark of
 nothing.)
 
-**7. We are 74 % and 80 % of MKL.** 711/964.4 and 745/933.9. The unpinned comparison suggested
+**7. We are 75 % and 80 % of MKL.** 719/964.4 and 751/933.9. The unpinned comparison suggested
 two thirds; pinning both sides showed MKL was being hurt more by migration than we were. The
 residual gap is kernel depth (MKL uses 16×6 register tiles, we use 8×8), and a work partition that
 is better than one static split over A strips.
