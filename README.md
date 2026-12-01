@@ -95,6 +95,19 @@ not add speed, so it competes only against untuned baselines — and the flat si
 None of the three is deleted from the code. They are selectable (`WUBU_ORDER_Z`,
 `WUBU_LOOP_TILE_OUTER`, `WUBU_LOOP_RECURSIVE`) and the harness that refuted them ships with them.
 
+**Threading: 8 threads, not 24.** `WUBU_LOOP_PACKED_MT` parallelises the A-strip loop (disjoint
+C row bands, per-thread pack buffers), best of three runs per point:
+
+| threads | 1 | 2 | 4 | 6 | **8** | 12 | 16 | 24 |
+|---|---|---|---|---|---|---|---|---|
+| 1024³ | 118.2 | 211.7 | 345.9 | 343.2 | **382.9** | 295.8 | 328.7 | 352.1 |
+| 2048³ | 110.4 | 200.8 | 352.0 | 451.1 | **523.0** | 361.7 | 430.0 | 454.1 |
+
+Peak is 8 threads — the 8 performance cores — for 3.2× (1024³) and 4.7× (2048³) over one thread.
+Past 8 the machine is 8 E-cores plus hyperthreads, and throughput *falls*; the same cliff the
+inference engine hit when it let OpenMP keep 24 threads. Single-run numbers here swing ±30 % on
+this shared laptop, so every point is best-of-three and the peak is a trend, not a contract.
+
 ## What the literature says, and what it implies for the next step
 
 - **Frigo, Leiserson, Prokop, Ramachandran**, *Cache-Oblivious Algorithms* (FOCS 1999; J. ACM

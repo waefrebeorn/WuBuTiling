@@ -10,6 +10,10 @@
 #include "wubu_tiling.h"
 #include "wubu_internal.h"
 
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
+
 #include <stdlib.h>
 #include <string.h>
 
@@ -139,16 +143,36 @@ int wubu_tiling_run(wubu_tiling *t, const float *a, const float *b, float *c)
 
     memset(c, 0, (size_t)M * N * sizeof(float));
 
-    if (t->cfg.loop == WUBU_LOOP_PACKED) {
+    if (t->cfg.loop == WUBU_LOOP_PACKED || t->cfg.loop == WUBU_LOOP_PACKED_MT) {
         /* BLIS-shaped nest: jc -> pc -> ic. A column panel of B is packed for one k slice and
          * stays resident while every 8-row strip of A streams through it. Two earlier shapes
          * were measured and both lost: i-outer/j-inner re-read all of B per A strip (0.58-0.81x
          * of the plain microkernel), and packing the whole K at once lost at 512^3 because the
-         * panel then exceeded what the slice loop wants to keep resident. */
+         * panel then exceeded what the slice loop wants to keep resident.
+         *
+         * In the MT variant the ic loop is the parallel one: every thread writes a disjoint
+         * band of C rows, so no reduction and no false sharing beyond a row boundary. Each
+         * thread gets its OWN A strip buffer -- sharing one would be a data race that still
+         * produces plausible numbers most of the time, which is the worst kind of bug. */
         const int ldb = nt, kc = kt;
+        const int mt_on = (t->cfg.loop == WUBU_LOOP_PACKED_MT);
+        int nthreads = 1;
+#if defined(_OPENMP)
+        if (mt_on) nthreads = omp_get_max_threads();
+#else
+        (void)mt_on;
+#endif
         float *bp = (float *)malloc((size_t)ldb * kc * sizeof(float));
-        float *ap = (float *)malloc((size_t)8 * kc * sizeof(float));
-        if (!bp || !ap) { free(bp); free(ap); free(rows); free(cols); return -1; }
+        float **aps = (float **)malloc((size_t)nthreads * sizeof(float *));
+        if (!bp || !aps) { free(bp); free(aps); free(rows); free(cols); return -1; }
+        for (int q = 0; q < nthreads; q++) {
+            aps[q] = (float *)malloc((size_t)8 * kc * sizeof(float));
+            if (!aps[q]) {
+                for (int r = 0; r < q; r++) free(aps[r]);
+                free(aps); free(bp); free(rows); free(cols);
+                return -1;
+            }
+        }
         for (int j0 = 0; j0 < N; j0 += nt) {
             const int width = (j0 + nt <= N) ? nt : (N - j0);
             for (int k0 = 0; k0 < K; k0 += kc) {
@@ -159,9 +183,19 @@ int wubu_tiling_run(wubu_tiling *t, const float *a, const float *b, float *c)
                     for (int jj = 0; jj < width; jj++) dst[jj] = src[jj];
                     for (int jj = width; jj < ldb; jj++) dst[jj] = 0.0f;
                 }
-                for (int i0 = 0; i0 < M; i0 += 8) {
+                const int strips = (M + 7) / 8;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) num_threads(nthreads) if(mt_on)
+#endif
+                for (int st = 0; st < strips; st++) {
+                    const int i0 = st * 8;
                     const int i1 = (i0 + 8 <= M) ? i0 + 8 : M;
                     const int nrows = i1 - i0;
+#if defined(_OPENMP)
+                    float *ap = aps[mt_on ? omp_get_thread_num() : 0];
+#else
+                    float *ap = aps[0];
+#endif
                     for (int p = 0; p < this_kc; p++)
                         for (int r = 0; r < 8; r++)
                             ap[(size_t)p * 8 + r] =
@@ -170,7 +204,8 @@ int wubu_tiling_run(wubu_tiling *t, const float *a, const float *b, float *c)
                 }
             }
         }
-        free(bp); free(ap); free(rows); free(cols);
+        for (int q = 0; q < nthreads; q++) free(aps[q]);
+        free(aps); free(bp); free(rows); free(cols);
         return 0;
     }
 
