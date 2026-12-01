@@ -135,6 +135,56 @@ void wubu_kernel_8x8_packed(int N, int kc, int ldb, const float *restrict ap,
     }
 }
 
+
+/* ---- 12x8 variant -------------------------------------------------------- */
+/* Same contract as the 8x8 packed kernel (A strip laid out [p][12], one strip per call), but 12
+ * accumulators instead of 8. The point is FMA density: one B vector load and one broadcast feed
+ * 12 multiply-adds instead of 8, so the loop does 12 flops per loaded float instead of 8.
+ * 12 accumulators + 1 B vector + address temps fits the 16 ymm registers. */
+void wubu_kernel_12x8_packed(int N, int kc, int ldb, const float *restrict ap,
+                             const float *restrict bp, float *restrict c,
+                             int i0, int i1, int jc0, int width)
+{
+    const int rows = i1 - i0;
+    for (int jj = 0; jj + 8 <= width; jj += 8) {
+        const int j = jc0 + jj;
+#define LOAD(R) (rows > (R) ? _mm256_loadu_ps(c + (size_t)(i0 + (R)) * N + j) : _mm256_setzero_ps())
+        __m256 a0 = LOAD(0), a1 = LOAD(1), a2 = LOAD(2), a3 = LOAD(3);
+        __m256 a4 = LOAD(4), a5 = LOAD(5), a6 = LOAD(6), a7 = LOAD(7);
+        __m256 a8 = LOAD(8), a9 = LOAD(9), a10 = LOAD(10), a11 = LOAD(11);
+#undef LOAD
+        for (int p = 0; p < kc; p++) {
+            const float *app = ap + (size_t)p * 12;
+            const __m256 bv = _mm256_loadu_ps(bp + (size_t)p * ldb + jj);
+            a0  = _mm256_fmadd_ps(_mm256_broadcast_ss(app + 0),  bv, a0);
+            a1  = _mm256_fmadd_ps(_mm256_broadcast_ss(app + 1),  bv, a1);
+            a2  = _mm256_fmadd_ps(_mm256_broadcast_ss(app + 2),  bv, a2);
+            a3  = _mm256_fmadd_ps(_mm256_broadcast_ss(app + 3),  bv, a3);
+            a4  = _mm256_fmadd_ps(_mm256_broadcast_ss(app + 4),  bv, a4);
+            a5  = _mm256_fmadd_ps(_mm256_broadcast_ss(app + 5),  bv, a5);
+            a6  = _mm256_fmadd_ps(_mm256_broadcast_ss(app + 6),  bv, a6);
+            a7  = _mm256_fmadd_ps(_mm256_broadcast_ss(app + 7),  bv, a7);
+            a8  = _mm256_fmadd_ps(_mm256_broadcast_ss(app + 8),  bv, a8);
+            a9  = _mm256_fmadd_ps(_mm256_broadcast_ss(app + 9),  bv, a9);
+            a10 = _mm256_fmadd_ps(_mm256_broadcast_ss(app + 10), bv, a10);
+            a11 = _mm256_fmadd_ps(_mm256_broadcast_ss(app + 11), bv, a11);
+        }
+#define STORE(R, V) do { if (rows > (R)) _mm256_storeu_ps(c + (size_t)(i0 + (R)) * N + j, (V)); } while (0)
+        STORE(0, a0);  STORE(1, a1);  STORE(2, a2);   STORE(3, a3);
+        STORE(4, a4);  STORE(5, a5);  STORE(6, a6);   STORE(7, a7);
+        STORE(8, a8);  STORE(9, a9);  STORE(10, a10); STORE(11, a11);
+#undef STORE
+    }
+    for (int jj = width & ~7; jj < width; jj++) {
+        const int j = jc0 + jj;
+        for (int r = 0; r < rows; r++) {
+            float acc = c[(size_t)(i0 + r) * N + j];
+            for (int p = 0; p < kc; p++) acc += ap[(size_t)p * 12 + r] * bp[(size_t)p * ldb + jj];
+            c[(size_t)(i0 + r) * N + j] = acc;
+        }
+    }
+}
+
 #else
 
 /* Built without -march that includes AVX2: say so loudly rather than silently measuring the
@@ -160,6 +210,18 @@ void wubu_kernel_8x8_packed(int N, int kc, int ldb, const float *ap, const float
             float acc = c[(size_t)i * N + jc0 + jj];
             for (int p = 0; p < kc; p++)
                 acc += ap[(size_t)p * 8 + (i - i0)] * bp[(size_t)p * ldb + jj];
+            c[(size_t)i * N + jc0 + jj] = acc;
+        }
+}
+
+void wubu_kernel_12x8_packed(int N, int kc, int ldb, const float *ap, const float *bp,
+                             float *c, int i0, int i1, int jc0, int width)
+{
+    for (int i = i0; i < i1; i++)
+        for (int jj = 0; jj < width; jj++) {
+            float acc = c[(size_t)i * N + jc0 + jj];
+            for (int p = 0; p < kc; p++)
+                acc += ap[(size_t)p * 12 + (i - i0)] * bp[(size_t)p * ldb + jj];
             c[(size_t)i * N + jc0 + jj] = acc;
         }
 }

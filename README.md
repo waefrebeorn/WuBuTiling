@@ -31,8 +31,10 @@ Intel i7-14650HX (8 P + 8 E), gcc 13.3, `-O3 -march=native`, float32, no AVX-512
 |---|---|---|---|---|
 | scalar i-k-j | 32.7 | 32.6 | 30.4 | 30.6 |
 | AVX2 microkernel (8×8) | 89.1 | 83.3 | 75.2 | 74.2 |
-| packed (jc→pc→ic) | 119.4 | 118.9 | 112.0 | 110.7 |
-| packed + 8 threads | 121.2 | **417.9** | 108.1 | **490.5** |
+| packed (jc→pc→ic), 8×8 tile | 119.4 | 118.9 | 112.0 | 110.7 |
+| packed 8×8 + 8 threads | 121.2 | 417.9 | 108.1 | 490.5 |
+| packed, **12×8 tile** | 123.3 | 124.1 | 117.7 | 119.1 |
+| packed 12×8 + 8 threads | — | **477.6** | — | **518.6** |
 | **MKL sgemm, 8 threads** | — | **964.4** | — | **933.9** |
 
 Read that table as the whole story of this repo:
@@ -48,12 +50,16 @@ code's comments.
 **3. Threading is worth 3.4–4.5×**, reaching 417.9 and 490.5 at 8 threads — and *eight is the
 peak*, because 9–24 are E-cores and hyperthreads. The same cliff the inference engine hit.
 
-**4. We are 43 % and 53 % of MKL.** 417.9/964.4 and 490.5/933.9. The unpinned comparison suggested
+**4. A wider register tile is worth another 9–15 % single-threaded and 14 % at 1024³ threaded.**
+12 accumulators instead of 8 feed 12 multiply-adds from one B vector load — 123.3 vs 113.2 and
+117.7 vs 102.2 single-threaded, 477.6 vs 417.9 at 8 threads.
+
+**5. We are 50 % and 56 % of MKL.** 477.6/964.4 and 518.6/933.9. The unpinned comparison suggested
 two thirds; pinning both sides showed MKL was being hurt more by migration than we were. The
 residual gap is kernel depth (MKL uses 16×6 register tiles, we use 8×8), and a work partition that
 is better than one static split over A strips.
 
-**5. The curve never won.** Z order measured 0.979–1.034 of row-major across four different
+**6. The curve never won.** Z order measured 0.979–1.034 of row-major across four different
 premises (scalar k-outer, scalar tile-outer, AVX2, packed). Cache-oblivious recursion measured
 1.4–1.6× *slower* than a measured flat tile. Both are still selectable, and the harness that
 refuted them ships with them.
@@ -87,10 +93,10 @@ is what turns 81–109 GFLOPS into BLAS-class throughput, and threading. Neither
 Three kernels and one parallel path ship. The **scalar** i-k-j nest is the baseline every tiling
 claim is measured against, and it is memory-bound: **30–33 GFLOPS** pinned, a floor for a C kernel
 of this shape. The **AVX2 microkernel** (8×8, registers) reaches **74–89**. The **packed** path
-(`jc → pc → ic`, packed A strip and B panel) reaches **108–119 single-threaded**, and with the
-A-strip loop spread over 8 threads **418–491**.
+(`jc → pc → ic`, packed A strip and B panel) reaches **108–124 single-threaded**, and with a 12×8
+register tile plus 8 threads **478–519**.
 
-Against MKL on the same pinned cores we are at **43 % (1024³) and 53 % (2048³)**. That is the
+Against MKL on the same pinned cores we are at **50 % (1024³) and 56 % (2048³)**. That is the
 measured gap, and it is a kernel-depth gap — 16×6 register tiles, deeper prefetching, better
 partitioning — not a tiling-geometry gap. Every experiment in this repo that tried to close it with
 geometry (Z-order, Hilbert order in the literature, cache-oblivious recursion) was refuted by

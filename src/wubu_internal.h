@@ -13,4 +13,8 @@ void wubu_kernel_8x8(int M, int N, int K, const float *a, const float *b, float 
 void wubu_kernel_8x8_packed(int N, int kc, int ldb, const float *ap, const float *bp,
                             float *c, int i0, int i1, int jc0, int width);
 
+/* 12-row variant: same contract, A strip laid out [p][12]. */
+void wubu_kernel_12x8_packed(int N, int kc, int ldb, const float *ap, const float *bp,
+                             float *c, int i0, int i1, int jc0, int width);
+
 #endif
