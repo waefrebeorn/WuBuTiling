@@ -179,6 +179,30 @@ All four are reported separately on purpose: quoting only the packed-and-threade
 hide that the geometry work bought nothing, and quoting only the scalar would hide that the
 kernel, not the layout, was the bottleneck all along.
 
+## The sweep used to hide its own answer
+
+The tuning sweep iterated `for (int l = 0; l < 5; l++)` over the loop modes, which stops at
+`PACKED`. `PACKED_MT`, `PACKED12`, `PACKED12_MT` and `PACKED6_MT` -- the threaded packed modes, and
+the ones this library actually ships -- were never measured. Its reported "best" at 512^3 was
+**112.86 GFLOPS**, from a configuration space that could not contain the winner.
+
+With the enumeration derived from `wubu_loop_order` (and the result array sized from the same count,
+since the literal `5` also sized the allocation), the same sweep on the same box reports:
+
+| size | best configuration | GFLOPS |
+|---|---|---|
+| 512^3 | `32x128x128` z `packed6_mt` | **418.4** |
+| 1024^3 | `64x128x128` z `packed6_mt` | **533.4** |
+
+The top rows are all `packed6_mt`/`packed12_mt` at `kt=128`; the best non-threaded mode is `packed`
+at 111 GFLOPS, and the register-blocked microkernel tops out at 98.7. So the earlier sweep tables
+were right about the *ordering within their own space* and wrong about everything outside it: the
+threaded 6x16 path is 3.7-4.7x what the sweep had been calling best, and `kt=128` -- not the
+`kt=16..32` the old top rows used -- is what the winner wants.
+
+This also reconciles the tables below (measured through `thread_ab` on the 6x16 path, 407-425 GFLOPS
+at 1024^3) with a sweep that claimed 113: the sweep was measuring a different, slower family.
+
 ## The scaling ceiling, and why it is not scheduling
 
 Marginal throughput of each added thread, tuned 6×16 path at 1024³:
@@ -236,7 +260,7 @@ make                # builds build/tile_sweep and build/test_tiling
 make test           # 4342 checks: every config vs an untiled reference, both orders,
                     # at the tile sizes the sweep uses and on square AND rectangular shapes
 make sweep          # the 512³ table
-./build/tile_sweep 1024        # ~5 min for all 200 configurations
+./build/tile_sweep 1024        # all 1800 configurations (5 dims x 5 dims x 4 kt x 2 orders x 9 loops)
 ./build/tile_sweep 1024 csv    # machine-readable
 ```
 

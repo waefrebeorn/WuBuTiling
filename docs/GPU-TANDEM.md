@@ -35,9 +35,15 @@ half the work, so it measured about twice the GFLOPS of a correct kernel:
 | mt=128 nt=128 kt=16 **z** micro | 160.9 | **81.2** | the old figure was half the product |
 | mt=128 nt=128 kt=64 **z** micro | 179.4 | **91.3** | ditto |
 
-Corrected, **Z order is not faster than row-major. It is the same 81.0-91.3 GFLOPS.** The apparent
-advantage in every earlier Z row of this repo's tables was the half-product, not locality. That is a
-negative result for the repo's central idea, and it is the honest one.
+Corrected, **Z order is not faster than row-major: 81.2 vs 81.0.** The apparent advantage in every
+earlier Z row of this repo's tables was the half-product, not locality.
+
+Scope of that statement, because it matters: those four rows are the MICRO loop, which is not the
+fastest family in this library -- after the sweep fix (see METHOD rule 11) the space reaches 533
+GFLOPS at 1024^3 on `packed6_mt`, and there the top two are z 533.37 and row 527.62, i.e. z ahead by
+1.1 %, which is run-level noise. So the honest form is: **across every loop mode measured, the
+traversal moves throughput by less than the noise between runs**. There is no Z win to build on and
+no Z penalty to avoid; it is not a tuning parameter.
 
 The fix removed the duplicate nest instead of patching a constant: both orders now run through one
 loop, the traversal contributes only the tile sequence (row-major is the identity sequence), and the

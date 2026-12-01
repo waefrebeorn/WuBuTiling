@@ -123,3 +123,15 @@ halves. With a card 27x the CPU the best split is 100 % GPU and the ceiling for 
 Giving the two devices *different* products at the same time is where the CPU becomes free --
 1.5-1.75x measured, both halves bit-identical. Also: warm up before timing. A first attempt showed
 2.30x because the sequential arm carried CUDA module load.
+
+## 11. A sweep is only as good as its enumeration
+
+`tile_sweep` looped `for (int l = 0; l < 5; l++)` over `wubu_loop_order`, which stops at `PACKED`.
+Every threaded packed mode -- the ones the library ships -- was absent, so the tool's "best" at 512^3
+(112.9 GFLOPS) came from a space that could not contain the answer. With the enumeration derived from
+the enum it reports 418.4 at 512^3 and 533.4 at 1024^3, both `packed6_mt`, both at `kt=128`.
+
+The same literal `5` sized the `malloc` behind the results array, so adding a mode overran the
+allocation (`malloc(): memory corruption`). One count, derived from the enum, now drives the array,
+the loop and the name table; the name table is checked against the enum's last member at run time so
+a new mode cannot be silently reported under an old name.
