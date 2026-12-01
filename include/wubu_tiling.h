@@ -33,11 +33,25 @@ typedef enum {
     WUBU_ORDER_Z   = 1
 } wubu_tile_order;
 
+/* Where the k-slice loop sits relative to the tile walk. This is not cosmetic: with the
+ * k loop OUTSIDE (the obvious reading of "for each slice, visit every tile"), each tile's A
+ * and B panels are re-fetched on every slice, the C block is never resident, and the order
+ * in which tiles are visited has almost nothing left to influence. With the tile walk
+ * OUTSIDE, one tile's C block stays hot across all k slices and the traversal decides which
+ * panels are hot when the next tile starts -- which is the only structure in which a
+ * quadtree order has anything to prove. Both are offered so the sweep can settle it. */
+typedef enum {
+    WUBU_LOOP_K_OUTER    = 0,   /* for each k-slice: visit every tile */
+    WUBU_LOOP_TILE_OUTER = 1,   /* for each tile: consume every k-slice */
+    WUBU_LOOP_RECURSIVE  = 2    /* cache-oblivious: halve the largest dimension, recurse */
+} wubu_loop_order;
+
 typedef struct {
-    int            mt;      /* tile rows */
-    int            nt;      /* tile columns */
-    int            kt;      /* depth of each k-slice */
-    wubu_tile_order order;  /* how the tile grid is traversed */
+    int             mt;      /* tile rows */
+    int             nt;      /* tile columns */
+    int             kt;      /* depth of each k-slice */
+    wubu_tile_order order;   /* how the tile grid is traversed */
+    wubu_loop_order loop;    /* where the k-slice loop sits */
 } wubu_tile_cfg;
 
 /* Opaque: the caller never sees the block layout. */

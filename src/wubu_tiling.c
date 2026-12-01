@@ -82,6 +82,47 @@ int wubu_tiling_order_of(const wubu_tiling *t, int *rows, int *cols)
 
 /* ---- the product --------------------------------------------------------- */
 
+
+/* ---- cache-oblivious recursion ------------------------------------------- */
+
+/* Frigo/Leiserson/Prokop/Ramachandran style: there is no tile size to choose. The block
+ * structure *emerges* from halving whichever of the three dimensions is currently largest,
+ * until a leaf is small enough to compute in place. The leaf is the only parameter, and it
+ * is a base-case convenience, not a tuned block size -- that is the distinction the 2016
+ * space-filling-curve study found to matter, and the reason a flat tile walk leaves so
+ * little on the table: the hierarchy does the blocking, not a table of sizes. */
+static void rec_gemm(const float *a, const float *b, float *c,
+                     int M, int N, int K,
+                     int i0, int i1, int j0, int j1, int k0, int k1, int leaf)
+{
+    const int di = i1 - i0, dj = j1 - j0, dk = k1 - k0;
+    if (di <= leaf && dj <= leaf) {
+        for (int i = i0; i < i1; i++) {
+            const float *ai = a + (size_t)i * K;
+            float *ci = c + (size_t)i * N;
+            for (int p = k0; p < k1; p++) {
+                const float aip = ai[p];
+                const float *bp = b + (size_t)p * N;
+                for (int j = j0; j < j1; j++) ci[j] += aip * bp[j];
+            }
+        }
+        return;
+    }
+    if (dk >= di && dk >= dj) {
+        const int km = k0 + dk / 2;
+        rec_gemm(a, b, c, M, N, K, i0, i1, j0, j1, k0, km, leaf);
+        rec_gemm(a, b, c, M, N, K, i0, i1, j0, j1, km, k1, leaf);
+    } else if (di >= dj) {
+        const int im = i0 + di / 2;
+        rec_gemm(a, b, c, M, N, K, i0, im, j0, j1, k0, k1, leaf);
+        rec_gemm(a, b, c, M, N, K, im, i1, j0, j1, k0, k1, leaf);
+    } else {
+        const int jm = j0 + dj / 2;
+        rec_gemm(a, b, c, M, N, K, i0, i1, j0, jm, k0, k1, leaf);
+        rec_gemm(a, b, c, M, N, K, i0, i1, jm, j1, k0, k1, leaf);
+    }
+}
+
 int wubu_tiling_run(wubu_tiling *t, const float *a, const float *b, float *c)
 {
     if (!t || !a || !b || !c) return -1;
@@ -97,28 +138,48 @@ int wubu_tiling_run(wubu_tiling *t, const float *a, const float *b, float *c)
 
     memset(c, 0, (size_t)M * N * sizeof(float));
 
-    /* k-slices outer, tile walk inner: every tile is visited once per slice, and within a
-     * slice the visit order is the tunable. */
-    for (int k0 = 0; k0 < K; k0 += kt) {
-        const int k1 = (k0 + kt <= K) ? k0 + kt : K;
+    if (t->cfg.loop == WUBU_LOOP_RECURSIVE) {
+        const int leaf = (mt > 0) ? mt : 16;
+        rec_gemm(a, b, c, M, N, K, 0, M, 0, N, 0, K, leaf);
+        free(rows); free(cols);
+        return 0;
+    }
+
+    if (t->cfg.loop == WUBU_LOOP_K_OUTER) {
+        /* Slices outer: every tile is visited once per slice. Cheap on A/B panels, but each
+         * tile pays for them again on the next slice, so traversal order has little to say. */
+        for (int k0 = 0; k0 < K; k0 += kt) {
+            const int k1 = (k0 + kt <= K) ? k0 + kt : K;
+            for (int idx = 0; idx < total; idx++) {
+                const int i0 = rows[idx] * mt, j0 = cols[idx] * nt;
+                const int i1 = (i0 + mt <= M) ? i0 + mt : M;
+                const int j1 = (j0 + nt <= N) ? j0 + nt : N;
+                for (int i = i0; i < i1; i++) {
+                    const float *ai = a + (size_t)i * K;
+                    float *ci = c + (size_t)i * N;
+                    for (int p = k0; p < k1; p++) {
+                        const float aip = ai[p];
+                        const float *bp = b + (size_t)p * N;
+                        for (int j = j0; j < j1; j++) ci[j] += aip * bp[j];
+                    }
+                }
+            }
+        }
+    } else {
+        /* Tiles outer: finish a tile's whole k range before moving on, so its C block stays
+         * resident and the next tile's panels are the ones the traversal just brought in.
+         * This is the configuration in which the visit order is a real knob. */
         for (int idx = 0; idx < total; idx++) {
-            const int i0 = rows[idx] * mt;
-            const int j0 = cols[idx] * nt;
+            const int i0 = rows[idx] * mt, j0 = cols[idx] * nt;
             const int i1 = (i0 + mt <= M) ? i0 + mt : M;
             const int j1 = (j0 + nt <= N) ? j0 + nt : N;
-            /* i-k-j inside the tile: for one row of A, stream a row of B and add it.
-             * The obvious i-j-k nest (dot product with stride N) measured 7.3 GFLOPS and
-             * made every tiling configuration identical -- the tile never got to matter
-             * because the strided read dominated. Keeping the j loop innermost makes both
-             * operands contiguous and turns the tile shape into the thing being measured. */
             for (int i = i0; i < i1; i++) {
                 const float *ai = a + (size_t)i * K;
                 float *ci = c + (size_t)i * N;
-                for (int p = k0; p < k1; p++) {
+                for (int p = 0; p < K; p++) {
                     const float aip = ai[p];
                     const float *bp = b + (size_t)p * N;
-                    for (int j = j0; j < j1; j++)
-                        ci[j] += aip * bp[j];
+                    for (int j = j0; j < j1; j++) ci[j] += aip * bp[j];
                 }
             }
         }

@@ -49,8 +49,10 @@ int main(void)
 
         for (size_t t = 0; t < sizeof mtv / sizeof *mtv; t++)
             for (size_t q = 0; q < sizeof ktv / sizeof *ktv; q++)
-                for (int order = 0; order < 2; order++) {
-                    wubu_tile_cfg cfg = { mtv[t], mtv[t], ktv[q], (wubu_tile_order)order };
+                for (int order = 0; order < 2; order++)
+                for (int loop = 0; loop < 3; loop++) {
+                    wubu_tile_cfg cfg = { mtv[t], mtv[t], ktv[q], (wubu_tile_order)order,
+                                          (wubu_loop_order)loop };
                     wubu_tiling *til = wubu_tiling_new(m, n, k, &cfg);
                     CHECK(til != NULL, "tiling_new accepts a valid configuration");
                     if (!til) continue;
@@ -91,8 +93,8 @@ int main(void)
 
     /* both orders must cover the same tile set */
     {
-        wubu_tile_cfg cr = { 16, 16, 16, WUBU_ORDER_ROW };
-        wubu_tile_cfg cz = { 16, 16, 16, WUBU_ORDER_Z };
+        wubu_tile_cfg cr = { 16, 16, 16, WUBU_ORDER_ROW, WUBU_LOOP_K_OUTER };
+        wubu_tile_cfg cz = { 16, 16, 16, WUBU_ORDER_Z, WUBU_LOOP_K_OUTER };
         wubu_tiling *tr = wubu_tiling_new(100, 100, 100, &cr);
         wubu_tiling *tz = wubu_tiling_new(100, 100, 100, &cz);
         CHECK(tr && tz, "both order tilings construct");
@@ -125,9 +127,9 @@ int main(void)
 
     /* invalid configurations are refused, not silently accepted */
     {
-        wubu_tile_cfg bad = { 0, 16, 16, WUBU_ORDER_ROW };
+        wubu_tile_cfg bad = { 0, 16, 16, WUBU_ORDER_ROW, WUBU_LOOP_K_OUTER };
         CHECK(wubu_tiling_new(64, 64, 64, &bad) == NULL, "zero tile row is refused");
-        wubu_tile_cfg good = { 16, 16, 16, WUBU_ORDER_ROW };
+        wubu_tile_cfg good = { 16, 16, 16, WUBU_ORDER_ROW, WUBU_LOOP_K_OUTER };
         CHECK(wubu_tiling_new(0, 64, 64, &good) == NULL, "zero m is refused");
     }
 

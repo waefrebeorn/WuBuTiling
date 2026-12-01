@@ -66,7 +66,7 @@ int main(int argc, char **argv)
     static const int dims[] = { 8, 16, 32, 64, 128 };
     static const int kts[] = { 16, 32, 64, 128 };
     const int nd = (int)(sizeof dims / sizeof *dims), nk = (int)(sizeof kts / sizeof *kts);
-    const int total = nd * nd * nk * 2;
+    const int total = nd * nd * nk * 2 * 3;
 
     result *rs = (result *)malloc((size_t)total * sizeof(result));
     if (!rs) return 1;
@@ -78,8 +78,10 @@ int main(int argc, char **argv)
     for (int a1 = 0; a1 < nd; a1++)
         for (int b1 = 0; b1 < nd; b1++)
             for (int c1 = 0; c1 < nk; c1++)
-                for (int o = 0; o < 2; o++) {
-                    wubu_tile_cfg cfg = { dims[a1], dims[b1], kts[c1], (wubu_tile_order)o };
+                for (int o = 0; o < 2; o++)
+                for (int l = 0; l < 3; l++) {
+                    wubu_tile_cfg cfg = { dims[a1], dims[b1], kts[c1], (wubu_tile_order)o,
+                                          (wubu_loop_order)l };
                     double g = 0.0;
                     int reps = 1;
                     if (run_once(m, n, k, &cfg, a, b, c, reps, &g) != 0) { rs[at].gflops = 0; rs[at].cfg = cfg; at++; continue; }
@@ -96,24 +98,44 @@ int main(int argc, char **argv)
     qsort(rs, (size_t)total, sizeof(result), cmp_desc);
 
     if (csv) {
-        printf("mt,nt,kt,order,gflops,size\n");
+        printf("mt,nt,kt,order,loop,gflops,size\n");
         for (int i = 0; i < total; i++)
-            printf("%d,%d,%d,%s,%.3f,%d\n", rs[i].cfg.mt, rs[i].cfg.nt, rs[i].cfg.kt,
-                   rs[i].cfg.order == WUBU_ORDER_Z ? "z" : "row", rs[i].gflops, size);
+            printf("%d,%d,%d,%s,%s,%.3f,%d\n", rs[i].cfg.mt, rs[i].cfg.nt, rs[i].cfg.kt,
+                   rs[i].cfg.order == WUBU_ORDER_Z ? "z" : "row",
+                   rs[i].cfg.loop == WUBU_LOOP_TILE_OUTER ? "tile" :
+                   rs[i].cfg.loop == WUBU_LOOP_RECURSIVE ? "rec" : "k", rs[i].gflops, size);
         free((void *)a); free((void *)b); free(c); free(rs);
         return 0;
     }
 
     printf("WuBu Tiling sweep -- %dx%dx%d, float32, %d configurations\n", m, n, k, total);
-    printf("%-6s %-6s %-5s %-5s %10s\n", "mt", "nt", "kt", "order", "GFLOPS");
+    printf("%-6s %-6s %-5s %-5s %-5s %10s\n", "mt", "nt", "kt", "order", "loop", "GFLOPS");
     for (int i = 0; i < 10; i++)
-        printf("%-6d %-6d %-5d %-5s %10.2f\n", rs[i].cfg.mt, rs[i].cfg.nt, rs[i].cfg.kt,
-               rs[i].cfg.order == WUBU_ORDER_Z ? "z" : "row", rs[i].gflops);
+        printf("%-6d %-6d %-5d %-5s %-5s %10.2f\n", rs[i].cfg.mt, rs[i].cfg.nt, rs[i].cfg.kt,
+               rs[i].cfg.order == WUBU_ORDER_Z ? "z" : "row",
+               rs[i].cfg.loop == WUBU_LOOP_TILE_OUTER ? "tile" :
+               rs[i].cfg.loop == WUBU_LOOP_RECURSIVE ? "rec" : "k", rs[i].gflops);
     printf("...\n");
     const result *worst = &rs[total - 1];
-    printf("%-6d %-6d %-5d %-5s %10.2f   <- worst\n", worst->cfg.mt, worst->cfg.nt,
-           worst->cfg.kt, worst->cfg.order == WUBU_ORDER_Z ? "z" : "row", worst->gflops);
+    printf("%-6d %-6d %-5d %-5s %-5s %10.2f   <- worst\n", worst->cfg.mt, worst->cfg.nt,
+           worst->cfg.kt, worst->cfg.order == WUBU_ORDER_Z ? "z" : "row",
+           worst->cfg.loop == WUBU_LOOP_TILE_OUTER ? "tile" :
+           worst->cfg.loop == WUBU_LOOP_RECURSIVE ? "rec" : "k", worst->gflops);
 
+    /* best of each (order, loop) pairing, over all shapes: does traversal matter at all? */
+    {
+        const char *on[2] = { "row", "z" }, *ln[3] = { "k-outer", "tile-outer", "recursive" };
+        printf("\nbest per (order, loop placement):\n");
+        for (int o = 0; o < 2; o++)
+            for (int l = 0; l < 3; l++) {
+                double best = 0.0; int bm = 0, bn = 0, bk = 0;
+                for (int i = 0; i < total; i++)
+                    if ((int)rs[i].cfg.order == o && (int)rs[i].cfg.loop == l && rs[i].gflops > best) {
+                        best = rs[i].gflops; bm = rs[i].cfg.mt; bn = rs[i].cfg.nt; bk = rs[i].cfg.kt;
+                    }
+                printf("  %-4s %-11s %8.2f GFLOPS  (%dx%dx%d)\n", on[o], ln[l], best, bm, bn, bk);
+            }
+    }
     /* how much the order alone is worth, holding the tile shape at the winner */
     double best_row = 0.0;
     for (int i = 0; i < total; i++)

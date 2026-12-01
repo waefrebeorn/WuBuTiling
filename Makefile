@@ -7,7 +7,7 @@ BIN     := build
 SRC     := src/wubu_tiling.c
 HDR     := include/wubu_tiling.h
 
-all: $(BIN)/tile_sweep $(BIN)/test_tiling
+all: $(BIN)/tile_sweep $(BIN)/test_tiling $(BIN)/rec_ab
 
 $(BIN):
 	@mkdir -p $(BIN)
@@ -17,6 +17,9 @@ $(BIN)/tile_sweep: tools/tile_sweep.c $(SRC) $(HDR) | $(BIN)
 
 $(BIN)/test_tiling: tests/test_tiling.c $(SRC) $(HDR) | $(BIN)
 	$(CC) $(CFLAGS) -o $@ tests/test_tiling.c $(SRC) $(LDLIBS)
+
+$(BIN)/rec_ab: tools/rec_ab.c $(SRC) $(HDR) | $(BIN)
+	$(CC) $(CFLAGS) -o $@ tools/rec_ab.c $(SRC) $(LDLIBS)
 
 test: $(BIN)/test_tiling
 	./$(BIN)/test_tiling

@@ -13,30 +13,63 @@ GFLOPS and its spread.
 
 ## Measured, on this laptop
 
-Intel i7-14650HX (8 P + 8 E), single-threaded, `-O3 -march=native`, gcc 13.3, float32,
-200 configurations per size:
+Intel i7-14650HX (8 P + 8 E), single-threaded, `-O3 -march=native`, gcc 13.3, float32.
+
+**Flat tiling, 200 configurations per size** (tile shape × order, k-loop outside):
 
 | size | best GFLOPS | config | worst | spread |
 |---|---|---|---|---|
 | 512³ | **43.68** | 128×128×16, z | 9.23 | 4.7× |
 | 1024³ | **32.74** | 32×128×16, row | 8.50 | 3.9× |
 
-Two things follow, and the second is the interesting one.
+**Three ideas were tested and two of them lost.** With the flat path allowed to pick its own
+winner *at every size* (so nothing is compared against a straw man), and the recursive path
+allowed its own leaf:
+
+| size | flat winner | flat GFLOPS | recursive best | rec/flat |
+|---|---|---|---|---|
+| 256³ | 128×128×32 row | 45.84 | 29.24 | 0.64 |
+| 512³ | 32×128×16 z | 43.66 | 27.66 | 0.63 |
+| 1024³ | 64×128×32 row | 34.71 | 25.45 | 0.73 |
+| 2048³ | 16×128×32 row | 34.39 | 23.99 | 0.70 |
 
 **1. The configuration space is worth 4×.** Tile shape alone spans 9.2 → 43.7 GFLOPS at 512³.
-Any single hardcoded tile shape is leaving a factor of up to 4.7 on the table for this kernel.
+Any single hardcoded shape leaves up to 4.7× on the table for this kernel. This is the
+repo's most defensible result: not a new algorithm, a measured map.
 
-**2. The Z-order hypothesis did not survive its own test.** Z order was best by 0.1 % at 512³
-(43.68 vs 43.64, inside run-to-run noise) and *lost* at 1024³, where the winner is plain
-row-major (32.74). WuBu Tiling's distinguishing claim — that the quadtree traversal buys
-locality a linear traversal does not — is **not supported on this kernel and CPU**. It is
-recorded here as a negative result, not deleted, because the harness that refuted it is the
-useful artifact.
+**2. Quadtree (Z) traversal: refuted.** Best by 0.1 % at 512³ (inside run-to-run noise),
+loses at 1024³. Making the experiment fairer — k-loop inside the tile walk, so a tile's C block
+is resident and the traversal has something to influence — did not rescue it.
 
-A likely reason, stated as a hypothesis rather than a finding: the i-k-j nest streams one row of
-`B` per row of `A`, so the tile shape already determines the reuse and the *order between tiles*
-matters only when the working set exceeds a cache level; at 1024³ the whole of `B` (4 MB) is
-close to L2, so the traversal has little left to optimise.
+**3. Cache-oblivious recursion: refuted on this kernel.** Halving the largest dimension
+(Frigo-style, leaf size as the only knob) is uniformly 1.4–1.6× *slower* than a measured flat
+tile. The literature explains why this is not a contradiction: recursion removes tuning, it does
+not add speed, so it competes only against untuned baselines — and the flat side here is tuned.
+
+None of the three is deleted from the code. They are selectable (`WUBU_ORDER_Z`,
+`WUBU_LOOP_TILE_OUTER`, `WUBU_LOOP_RECURSIVE`) and the harness that refuted them ships with them.
+
+## What the literature says, and what it implies for the next step
+
+- **Frigo, Leiserson, Prokop, Ramachandran**, *Cache-Oblivious Algorithms* (FOCS 1999; J. ACM
+  59(1), 2012) — recursive half-splitting gives asymptotically optimal cache behaviour with no
+  tuned block size. It is a portability argument, not a peak-performance one. Matches result 3.
+- **Reissmann, Jahre, Meyer**, *A Study of Energy and Locality Effects using Space-filling Curves*
+  (arXiv:1606.06133, 2016) — dense matrix–matrix multiplication traversed in Morton and Hilbert
+  order. Both curves improve locality; **the Hilbert curve's index arithmetic outweighs its
+  locality gain**, while Morton's is roughly balanced against it. Independently predicts result 2.
+- **Georganas, Heinecke, Dubey** (Intel), *Space Filling Curves is All You Need: Communication-Avoiding
+  Matrix Multiplication Made Simple* (arXiv:2601.16294, 2026) — up to **5.5× over vendor libraries**
+  per shape, 1.8× weighted harmonic mean, and **1.85× on LLM prefill**, platform- and shape-oblivious.
+  The important difference: the curve drives **recursive partitioning with communication-avoiding
+  replication and a vectorised microkernel**, not the visit order of a scalar tile loop.
+- **AMD Composable Kernel** (`ck_tile` `SpaceFillingCurve`) ships SFC tensor traversal as
+  production infrastructure, for the same reason.
+
+The implication is uncomfortable and worth stating: the 4× spread above is *this kernel's* spread.
+The literature's wins come from the microkernel and the data movement, not from reordering tiles.
+So the next lever is a vectorised (AVX2/FMA) leaf kernel with packing — at which point the tiling
+question should be asked again, because a kernel that is not memory-bound answers it differently.
 
 ## Honest about the kernel
 
