@@ -124,6 +124,33 @@ All four are reported separately on purpose: quoting only the packed-and-threade
 hide that the geometry work bought nothing, and quoting only the scalar would hide that the
 kernel, not the layout, was the bottleneck all along.
 
+## Where the remaining gap is
+
+`perf` on the tuned path (`perf_event_paranoid=4`, so this needs root), 1024³, 8 threads:
+
+| counter | value |
+|---|---|
+| cycles (`cpu_core`) | 825.1 M |
+| instructions | 3.36 G |
+| IPC | **4.07** |
+| LLC load misses | 31.6 k |
+| cache misses | 367 k |
+| branch misses | 249 k |
+
+So the tuned kernel is **not memory-bound and not branch-bound** — LLC misses are effectively zero
+and IPC is already high. Disassembling the 12×8 inner loop shows no register spills and a tight
+body: 12 `vbroadcastss` + 12 `vfmadd` + 1 load per k. The kernel is issue-limited: half its
+instructions are broadcasts feeding the other half's FMA.
+
+That means the next gain must come from **raising FMA density**, not from locality: a 6×16 tile
+(12 accumulators as six rows × two vectors, six broadcasts per k instead of twelve) puts 12 FMAs
+against 8 non-FMA ops instead of 12 against 13. That is the orientation BLIS uses, and it is the
+measured next step — not a currently claimed result.
+
+Two beliefs were tested and killed on the way here, both recorded rather than quietly dropped:
+software prefetch (370.5 vs 373.3 median, inside noise) and vectorising the B-panel pack
+(670 vs 656 at 1024³, 585 vs 610 at 2048³ — no effect).
+
 ## Reproduce
 
 ```

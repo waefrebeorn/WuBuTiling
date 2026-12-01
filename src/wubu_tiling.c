@@ -183,8 +183,13 @@ int wubu_tiling_run(wubu_tiling *t, const float *a, const float *b, float *c)
                 for (int p = 0; p < this_kc; p++) {
                     const float *src = b + (size_t)(k0 + p) * N + j0;
                     float *dst = bp + (size_t)p * ldb;
-                    for (int jj = 0; jj < width; jj++) dst[jj] = src[jj];
-                    for (int jj = width; jj < ldb; jj++) dst[jj] = 0.0f;
+                    /* A row of the panel is contiguous in the source, so this is a memcpy.
+                     * Measured against the element-wise loop interleaved on the same cores: no
+                     * difference (670 vs 656 at 1024^3, 585 vs 610 at 2048^3) -- packing is not
+                     * a meaningful share of the instruction stream once the kernel is this wide.
+                     * memcpy is kept because it is shorter, not because it is faster. */
+                    memcpy(dst, src, (size_t)width * sizeof(float));
+                    if (width < ldb) memset(dst + width, 0, (size_t)(ldb - width) * sizeof(float));
                 }
                 const int strips = (M + strip - 1) / strip;
 #if defined(_OPENMP)
