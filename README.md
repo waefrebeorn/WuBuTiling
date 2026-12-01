@@ -108,6 +108,24 @@ Past 8 the machine is 8 E-cores plus hyperthreads, and throughput *falls*; the s
 inference engine hit when it let OpenMP keep 24 threads. Single-run numbers here swing ±30 % on
 this shared laptop, so every point is best-of-three and the peak is a trend, not a contract.
 
+**Calibration against MKL.** Measured interleaved with the torch/MKL build on this box
+(`/home/wubu/opt/h3d/bin/python`, `torch.set_num_threads(8)`), so both sides sit in the same
+thermal window rather than minutes apart:
+
+| size | WuBuTiling, 8 threads | MKL sgemm, 8 threads | ratio |
+|---|---|---|---|
+| 1024³ | 252–271 (up to 427 in a cool window) | 380–382 | **0.66–1.10** |
+| 2048³ | 388–475 (up to 523) | 689–691 | **0.56–0.76** |
+
+So the honest position is **about two thirds of MKL**, not "an order of magnitude off" — that
+earlier claim was a guess and this table replaces it. The residual gap is the parts this repo does
+not implement: a deeper microkernel (MKL uses 16×6 register tiles against our 8×8), software
+prefetch, and better parallel work partitioning than one static split of the A strips.
+
+The variance is real and belongs in the table: on this shared laptop the same configuration
+measures 252–427 GFLOPS at 1024³ depending on when it runs. Any single number quoted from this repo
+should be read as "best seen in that window", which is why the ranges are printed here.
+
 ## What the literature says, and what it implies for the next step
 
 - **Frigo, Leiserson, Prokop, Ramachandran**, *Cache-Oblivious Algorithms* (FOCS 1999; J. ACM
