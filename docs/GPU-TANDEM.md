@@ -51,8 +51,17 @@ matched, rel < 2e-4). RTX 5050 Laptop, 20 SMs.
 
 | size | best config | GFLOPS |
 |---|---|---|
+| 512^3 | 128x128x32 8x8, row | 2814 |
 | 1024^3 | 128x128x32 8x8, row | 3754 |
-| 2048^3 | 128x128x32 8x8, row | **4036** |
+| 1536^3 | 128x128x16 8x8, row | 4201 |
+| 2048^3 | 128x128x16 8x8, row | **4535** |
+| 3072^3 | 128x128x32 8x8, row | 4102 |
+| 4096^3 | 128x128x16 8x8, z | 4136 |
+
+The curve peaks at 2048^3 (4535 GFLOPS) and flattens past it -- at 3072 and 4096 the block shape stops
+mattering because every configuration saturates the card, which is also why a Z config wins there by
+noise. On a laptop GPU the plateau is power and thermal, not tiling; a config search above 2048^3
+buys nothing.
 
 Order on the GPU: row 4036 vs Z 3901 at 2048^3 (-3.4 %), 3748 vs 3731 at 1024^3. The hardware
 scheduler reorders blocks regardless of launch order, so the curve has little left to influence --
