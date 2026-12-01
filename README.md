@@ -104,6 +104,14 @@ The term **WuBu Tiling** names the specific combination used here — quadtree-o
 traversal swept jointly with tile shape and measured against a row-major baseline — and makes
 no claim of being first. See `THIRD_PARTY.md`.
 
+## Concepts
+
+`docs/CONCEPTS.md` separates the mechanism (what a traversal buys, measured) from the
+metaphor (sphere packing, hyperbolic tessellation, aperiodic tilings — useful for thinking,
+explicitly not evidence), and lists three unmeasured hypotheses about applying this to AI
+memory coordination (KV-cache page order, MoE weight streaming, one artifact across a
+laptop/server/accelerator hierarchy).
+
 ## Provenance
 
 The Z-order traversal came out of auditing a third-party quadtree art project for its
