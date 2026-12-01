@@ -36,7 +36,7 @@ Intel i7-14650HX (8 P + 8 E), gcc 13.3, `-O3 -march=native`, float32, no AVX-512
 | packed, **12×8 tile** | 123.3 | 124.1 | 117.7 | 119.1 |
 | packed 12×8 + 8 threads | — | 477.6 | — | 518.6 |
 | packed 12×8 + 8 threads, swept (nt=256, kt=512) | — | 668 | — | 630–700 |
-| **packed 6×16 + 8 threads, swept** | **141.3** | **719** | **137.3** | **751** |
+| **packed 6×16 + 8 threads, dynamic** | **141.3** | **723** | **137.3** | **766** |
 | **MKL sgemm, 8 threads** | — | **964.4** | — | **933.9** |
 
 **Panel sizing was 34 % of the performance, on this repo's own kernel.** Holding the kernel fixed
@@ -70,6 +70,24 @@ the documented default. Thread sweep at that config (1024³, pinned, two rounds 
 Eight threads is the peak and the cliff past it is sharp — 10 threads loses 30 %. Single thread
 runs 141.3 (1024³) and 137.3 (2048³), so 8 threads is **5.1–5.5×**, i.e. ~70 % parallel efficiency.
 
+**Static splitting was leaving 22 % on the table at 2048³.** At M=1024 there are 171 six-row strips
+across 8 threads — 21.4 each — so the last thread runs a whole strip past the others. Measured in
+the same window, pinned, 8 threads:
+
+| schedule | 1024³ | 2048³ |
+|---|---|---|
+| `static` | 715 | 625 |
+| `dynamic`, chunk 1 | 723 | **764** |
+| `dynamic`, chunk 2 | **724** | 760 |
+| `dynamic`, chunk 4 | 677 | 750 |
+| `dynamic`, chunk 16 | 531 | — |
+
+Dynamic is now the default (`WUBU_MT_SCHED=static` opts out, `WUBU_MT_CHUNK=n` sets the chunk).
+Chunk size matters in both directions: 16 is 27 % slower than 1 because the per-unit overhead
+outweighs the balance. Note the absolute numbers drift on this shared laptop — `static` measured
+751–765 at 2048³ in an earlier, quieter window — so the schedule comparison is only trustworthy
+because both sides were interleaved within the same run.
+
 Read that table as the whole story of this repo:
 
 **1. The kernel is worth 3.6×.** Scalar 32.7 → packed 119.4 at one thread. Every tiling claim in
@@ -97,7 +115,7 @@ address as the low half, so columns 8–15 were never written. The gate caught i
 failures, and the numbers above are from after the fix. (A fast wrong kernel is a benchmark of
 nothing.)
 
-**7. We are 75 % and 80 % of MKL.** 719/964.4 and 751/933.9. The unpinned comparison suggested
+**7. We are 75 % and 82 % of MKL.** 723/964.4 and 766/933.9. The unpinned comparison suggested
 two thirds; pinning both sides showed MKL was being hurt more by migration than we were. The
 residual gap is kernel depth (MKL uses 16×6 register tiles, we use 8×8), and a work partition that
 is better than one static split over A strips.

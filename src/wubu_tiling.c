@@ -164,7 +164,21 @@ int wubu_tiling_run(wubu_tiling *t, const float *a, const float *b, float *c)
                            t->cfg.loop == WUBU_LOOP_PACKED6_MT);
         int nthreads = 1;
 #if defined(_OPENMP)
-        if (mt_on) nthreads = omp_get_max_threads();
+        if (mt_on) {
+            /* Static splits are fine when the strip count divides evenly across threads; at
+             * M=1024 there are 171 strips over 8 threads, so the last thread runs a whole strip
+             * past the others. WUBU_MT_SCHED=dynamic lets that be measured instead of assumed. */
+            static int sched_set = 0;
+            if (!sched_set) {
+                const char *e = getenv("WUBU_MT_SCHED");
+                const char *ch = getenv("WUBU_MT_CHUNK");
+                const int chunk = ch ? atoi(ch) : 0;
+                omp_set_schedule((e && strcmp(e, "static") == 0) ? omp_sched_static
+                                                                 : omp_sched_dynamic, chunk);
+                sched_set = 1;
+            }
+            nthreads = omp_get_max_threads();
+        }
 #else
         (void)mt_on;
 #endif
@@ -196,7 +210,7 @@ int wubu_tiling_run(wubu_tiling *t, const float *a, const float *b, float *c)
                 }
                 const int strips = (M + strip - 1) / strip;
 #if defined(_OPENMP)
-#pragma omp parallel for schedule(static) num_threads(nthreads) if(mt_on)
+#pragma omp parallel for schedule(runtime) num_threads(nthreads) if(mt_on)
 #endif
                 for (int st = 0; st < strips; st++) {
                     const int i0 = st * strip;
