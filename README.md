@@ -84,16 +84,21 @@ is what turns 81–109 GFLOPS into BLAS-class throughput, and threading. Neither
 
 ## Honest about the kernel
 
-Three kernels ship. The **scalar** i-k-j nest is the baseline every tiling claim is measured
-against, and it is memory-bound: 34–44 GFLOPS, which is a floor for a C kernel of this shape. The
-**packed AVX2 kernel** (`wubu_kernel_8x8_packed`, 8 rows × 8 columns in registers, packed A strip
-and packed B panel) reaches **109–120 GFLOPS**, 3.1–3.5× the scalar path. It is still single
-threaded and still an order of magnitude off an optimised BLAS on this CPU, which runs 16 threads
-and a hand-tuned kernel; threading is the next lever and is not claimed here.
+Three kernels and one parallel path ship. The **scalar** i-k-j nest is the baseline every tiling
+claim is measured against, and it is memory-bound: **30–33 GFLOPS** pinned, a floor for a C kernel
+of this shape. The **AVX2 microkernel** (8×8, registers) reaches **74–89**. The **packed** path
+(`jc → pc → ic`, packed A strip and B panel) reaches **108–119 single-threaded**, and with the
+A-strip loop spread over 8 threads **418–491**.
 
-Both are reported separately on purpose: quoting only the microkernel would compare tilings under
-a premise the repo never justified, and quoting only the scalar would hide that the kernel, not
-the geometry, was the bottleneck all along.
+Against MKL on the same pinned cores we are at **43 % (1024³) and 53 % (2048³)**. That is the
+measured gap, and it is a kernel-depth gap — 16×6 register tiles, deeper prefetching, better
+partitioning — not a tiling-geometry gap. Every experiment in this repo that tried to close it with
+geometry (Z-order, Hilbert order in the literature, cache-oblivious recursion) was refuted by
+measurement.
+
+All four are reported separately on purpose: quoting only the packed-and-threaded number would
+hide that the geometry work bought nothing, and quoting only the scalar would hide that the
+kernel, not the layout, was the bottleneck all along.
 
 ## Reproduce
 
