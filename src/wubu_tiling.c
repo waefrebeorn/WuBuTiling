@@ -197,6 +197,11 @@ int wubu_tiling_run(wubu_tiling *t, const float *a, const float *b, float *c)
             const int width = (j0 + nt <= N) ? nt : (N - j0);
             for (int k0 = 0; k0 < K; k0 += kc) {
                 const int this_kc = (k0 + kc <= K) ? kc : (K - k0);
+                /* Packing the B panel is the one serial phase left inside the (jc, pc) stages, so
+                 * every thread waits on it while seven idle. Spread it too: rows are independent. */
+#if defined(_OPENMP) && !defined(WUBU_SERIAL_PACK)
+#pragma omp parallel for schedule(static) if(mt_on)
+#endif
                 for (int p = 0; p < this_kc; p++) {
                     const float *src = b + (size_t)(k0 + p) * N + j0;
                     float *dst = bp + (size_t)p * ldb;

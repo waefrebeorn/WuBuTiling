@@ -36,7 +36,7 @@ Intel i7-14650HX (8 P + 8 E), gcc 13.3, `-O3 -march=native`, float32, no AVX-512
 | packed, **12×8 tile** | 123.3 | 124.1 | 117.7 | 119.1 |
 | packed 12×8 + 8 threads | — | 477.6 | — | 518.6 |
 | packed 12×8 + 8 threads, swept (nt=256, kt=512) | — | 668 | — | 630–700 |
-| **packed 6×16 + 8 threads, dynamic** | **141.3** | **723** | **137.3** | **766** |
+| **packed 6×16 + 8 threads, dynamic, parallel pack** | **141.3** | **764** | **137.3** | **802** |
 | **MKL sgemm, 8 threads** | — | **964.4** | — | **933.9** |
 
 **Panel sizing was 34 % of the performance, on this repo's own kernel.** Holding the kernel fixed
@@ -115,12 +115,19 @@ address as the low half, so columns 8–15 were never written. The gate caught i
 failures, and the numbers above are from after the fix. (A fast wrong kernel is a benchmark of
 nothing.)
 
-**7. We are 75 % and 82 % of MKL.** 723/964.4 and 766/933.9. The unpinned comparison suggested
+**7. We are 79 % and 86 % of MKL.** 764/964.4 and 802/933.9. The unpinned comparison suggested
 two thirds; pinning both sides showed MKL was being hurt more by migration than we were. The
 residual gap is kernel depth (MKL uses 16×6 register tiles, we use 8×8), and a work partition that
 is better than one static split over A strips.
 
-**8. The curve never won.** Z order measured 0.979–1.034 of row-major across four different
+**8. Per core we are within 8–11 % of MKL; the rest of the gap is threading.** Measured
+same-window, single-thread: MKL 154.0/153.8, WuBuTiling 141.3/137.4. At 8 threads MKL reaches
+6.26×/6.06× and we reach 5.4×/5.8×. So the remaining ~15 % is **parallel efficiency**, not kernel
+depth — which is the opposite of what this file claimed before it was measured. The serial B-panel
+pack was one cause: it left seven threads waiting at every (jc, pc) stage, and parallelising it
+alone was worth +6 % at 1024³ and +4 % at 2048³.
+
+**9. The curve never won.** Z order measured 0.979–1.034 of row-major across four different
 premises (scalar k-outer, scalar tile-outer, AVX2, packed). Cache-oblivious recursion measured
 1.4–1.6× *slower* than a measured flat tile. Both are still selectable, and the harness that
 refuted them ships with them.
