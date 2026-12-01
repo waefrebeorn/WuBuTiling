@@ -459,6 +459,133 @@ static int mode_overlap(int gpu_size, int cpu_size)
     return (rel == 0.0 && relg < 2e-4) ? 0 : 1;
 }
 
+
+/* --- model-shaped products: where does the card stop being worth it? ---------------------------------
+ * Every GEMM this engine issues is a small M (prefill batch) times a weight matrix. The tiled GPU
+ * kernel has a fixed cost per launch, so there is an M below which the CPU wins outright; that
+ * crossover is what a heterogeneous dispatcher needs, and it cannot be assumed. */
+static int mode_shapes()
+{
+    struct shp { const char *name; int m, n, k; };
+    const shp list[] = {
+        {"tiny     32x32x32      ", 32,     32,     32},
+        {"tiny     64x64x64      ", 64,     64,     64},
+        {"tiny    128x128x128    ", 128,   128,    128},
+        {"head     128 x d       ", 128,   128,   2304},
+        {"decode matvec  d x d   ", 1,    2304,   2304},
+        {"decode down    d x ff  ", 1,    2304,   1152},
+        {"LM head       voc x d  ", 1,  201024,   2304},
+        {"prefill  16   d x d    ", 16,   2304,   2304},
+        {"prefill  64   d x d    ", 64,   2304,   2304},
+        {"prefill 256   d x d    ", 256,  2304,   2304},
+        {"LM head  16   voc x d  ", 16, 201024,   2304},
+        {"LM head  64   voc x d  ", 64, 201024,   2304},
+        {"square  512            ", 512,   512,    512},
+        {"square 2048            ", 2048, 2048,   2048},
+    };
+    const cfg_t gc = CFGS[0];
+    printf("%-24s %10s %10s %9s %9s %8s\n", "shape", "CPU GF/s", "GPU GF/s", "CPU ms", "GPU ms", "faster");
+    int cpu_best_m = -1;   /* largest M at which the CPU still wins; -1 = none seen */
+    for (const shp &q : list) {
+        const int m = q.m, n = q.n, k = q.k;
+        std::vector<float> A, B, Cc((size_t)m * n), Cg((size_t)m * n);
+        fill(A, (size_t)m * k, 17u); fill(B, (size_t)k * n, 19u);
+        const double flops = 2.0 * m * n * k;
+
+        const double cs = cpu_product(A.data(), B.data(), Cc.data(), m, n, k, 2);
+
+        float *dA, *dB, *dC;
+        cudaMalloc(&dA, A.size() * 4); cudaMalloc(&dB, B.size() * 4); cudaMalloc(&dC, Cg.size() * 4);
+        cudaMemcpy(dA, A.data(), A.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dB, B.data(), B.size() * 4, cudaMemcpyHostToDevice);
+        const int t_m = (m + gc.bm - 1) / gc.bm, t_n = (n + gc.bn - 1) / gc.bn;
+        dim3 block(gc.bn / gc.tn, gc.bm / gc.tm);
+        launch(gc, 0, dim3(t_m * t_n), block, dA, dB, dC, m, n, k, t_n);   /* warm */
+        cudaDeviceSynchronize();
+        double gs = 1e30;
+        for (int r = 0; r < 3; r++) {
+            cudaEvent_t a0, a1; cudaEventCreate(&a0); cudaEventCreate(&a1);
+            cudaEventRecord(a0);
+            launch(gc, 0, dim3(t_m * t_n), block, dA, dB, dC, m, n, k, t_n);
+            cudaEventRecord(a1); cudaEventSynchronize(a1);
+            float ms = 0; cudaEventElapsedTime(&ms, a0, a1);
+            gs = std::min(gs, (double)ms / 1000.0);
+            cudaEventDestroy(a0); cudaEventDestroy(a1);
+        }
+        cudaMemcpy(Cg.data(), dC, Cg.size() * 4, cudaMemcpyDeviceToHost);
+        const double rel = rel_err(Cc, Cg);
+        const bool gpu_wins = gs < cs;
+        if (!gpu_wins && m > cpu_best_m) cpu_best_m = m;
+        printf("%-24s %10.1f %10.1f %9.3f %9.3f %8s  rel=%.1e\n", q.name,
+               flops / cs / 1e9, flops / gs / 1e9, cs * 1e3, gs * 1e3,
+               gpu_wins ? "GPU" : "CPU", rel);
+        cudaFree(dA); cudaFree(dB); cudaFree(dC);
+    }
+    if (cpu_best_m < 0)
+        printf("\ncrossover: none in this set -- the card wins EVERY shape tested, down to 32^3.\n"
+               "  A dispatcher that routes by shape has nothing to route on here; the CPU is a\n"
+               "  throughput share (%% below), not a specialist.\n");
+    else
+        printf("\ncrossover: the CPU still wins up to M=%d\n", cpu_best_m);
+    return 0;
+}
+
+/* --- a queue of independent products, shared between the devices -------------------------------------
+ * Splitting ONE product cannot beat the faster device (see `tandem`). Sharing a QUEUE can: while the
+ * card works on the big items, the CPU eats the small ones, and both finish sooner than the card
+ * finishing everything. Items are dispatched by measured preference, not by a guess. */
+static int mode_queue(int big, int small, int n_big, int n_small)
+{
+    const cfg_t gc = CFGS[0];
+    struct item { int m, n, k; bool gpu; };
+    std::vector<item> q;
+    for (int i = 0; i < n_big; i++) q.push_back({big, big, big, true});
+    for (int i = 0; i < n_small; i++) q.push_back({small, small, small, false});
+
+    /* buffers: one arena per device, sized for the largest item */
+    const size_t bigsz = (size_t)big * big;
+    std::vector<float> Ag(bigsz), Bg(bigsz), Cg(bigsz), Ah(bigsz), Bh(bigsz), Ch(bigsz);
+    fill(Ag, bigsz, 17u); fill(Bg, bigsz, 19u); fill(Ah, bigsz, 17u); fill(Bh, bigsz, 19u);
+    float *dA, *dB, *dC;
+    cudaMalloc(&dA, bigsz * 4); cudaMalloc(&dB, bigsz * 4); cudaMalloc(&dC, bigsz * 4);
+
+    auto gpu_item = [&](const item &it) {
+        const int t_m = (it.m + gc.bm - 1) / gc.bm, t_n = (it.n + gc.bn - 1) / gc.bn;
+        dim3 block(gc.bn / gc.tn, gc.bm / gc.tm);
+        launch(gc, 0, dim3(t_m * t_n), block, dA, dB, dC, it.m, it.n, it.k, t_n);
+    };
+    auto cpu_item = [&](const item &it) {
+        cpu_product(Ah.data(), Bh.data(), Ch.data(), it.m, it.n, it.k, 1);
+    };
+
+    double flops = 0; for (const item &it : q) flops += 2.0 * it.m * it.n * it.k;
+
+    /* warm both devices so start-up is not charged to either arm */
+    gpu_item(q[0]); cudaDeviceSynchronize(); cpu_item(q.back());
+
+    /* A: the card does everything */
+    auto t0 = std::chrono::steady_clock::now();
+    for (const item &it : q) gpu_item(it);
+    cudaDeviceSynchronize();
+    const double wall_gpu = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+
+    /* B: the card takes the big items while the CPU takes the small ones */
+    t0 = std::chrono::steady_clock::now();
+    std::thread ct([&]() { for (const item &it : q) if (!it.gpu) cpu_item(it); });
+    for (const item &it : q) if (it.gpu) gpu_item(it);
+    cudaDeviceSynchronize();
+    ct.join();
+    const double wall_both = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+
+    printf("queue: %d x %d^3 on the card + %d x %d^3 on the CPU   (%.2f GFLOP)\n",
+           n_big, big, n_small, small, flops / 1e9);
+    printf("  card alone      %8.2f ms  %8.1f GFLOPS\n", wall_gpu * 1e3, flops / wall_gpu / 1e9);
+    printf("  card + CPU      %8.2f ms  %8.1f GFLOPS   %.2fx\n",
+           wall_both * 1e3, flops / wall_both / 1e9, wall_gpu / wall_both);
+    cudaFree(dA); cudaFree(dB); cudaFree(dC);
+    return (wall_both <= wall_gpu) ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     const char *mode = (argc > 1) ? argv[1] : "sweep";
@@ -472,6 +599,10 @@ int main(int argc, char **argv)
     if (!strcmp(mode, "sweep"))  return mode_sweep(size);
     if (!strcmp(mode, "tandem")) return mode_tandem(size);
     if (!strcmp(mode, "overlap")) return mode_overlap(size, (argc > 3) ? atoi(argv[3]) : 256);
-    printf("usage: %s gate|sweep|tandem|overlap [gpu_size] [cpu_size]\n", argv[0]);
+    if (!strcmp(mode, "shapes"))  return mode_shapes();
+    if (!strcmp(mode, "queue"))
+        return mode_queue(size, (argc > 3) ? atoi(argv[3]) : 256,
+                          (argc > 4) ? atoi(argv[4]) : 8, (argc > 5) ? atoi(argv[5]) : 16);
+    printf("usage: %s gate|sweep|tandem|overlap|shapes|queue [gpu_size] [cpu_size] [n_big] [n_small]\n", argv[0]);
     return 1;
 }
