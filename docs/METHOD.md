@@ -1,8 +1,8 @@
 # How to measure this repo (and any GEMM) without fooling yourself
 
-Every number in the README was produced under these rules. Three of the four were adopted because
-a measurement was already wrong without them, so they are written down as rules with the incident
-that bought them, not as tidy advice.
+Every number in the README was produced under these rules. Most of them exist because a
+measurement was already wrong without them, so they are written down as rules with the incident
+that bought each one, not as tidy advice.
 
 ## 1. Pin to physical cores, and check the topology before believing `0-N`
 
