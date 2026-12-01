@@ -586,6 +586,94 @@ static int mode_queue(int big, int small, int n_big, int n_small)
     return (wall_both <= wall_gpu) ? 0 : 1;
 }
 
+/* --- the M=1 kernel the model actually spends its decode on ---------------------------------------
+ * A tiled GEMM at M=1 computes 128-row tiles with 127 rows empty, so it is really a bandwidth test
+ * wearing a GEMM's clothes. y[n] = sum_k A[k][n] * x[k] with A row-major is coalesced if threads walk
+ * the COLUMNS, so one thread owns four output columns and streams the rows. */
+__global__ void gemv4_k(const float4 *__restrict__ A, const float *__restrict__ x,
+                        float4 *__restrict__ y, int rows, int n4)
+{
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n4) return;
+    float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (int r = 0; r < rows; ++r) {
+        const float4 a = A[(size_t)r * n4 + c];
+        const float xv = x[r];
+        acc.x += a.x * xv; acc.y += a.y * xv; acc.z += a.z * xv; acc.w += a.w * xv;
+    }
+    y[c] = acc;
+}
+
+static int mode_gemv(int rows, int cols)
+{
+    std::vector<float> A((size_t)rows * cols), x((size_t)rows), yt((size_t)cols), yg((size_t)cols);
+    fill(A, A.size(), 17u); fill(x, x.size(), 23u);
+
+    /* reference: the CPU's own tiled path, which is what the engine runs today */
+    /* cpu_product(A, B, C, m, n, k) is A[m x k] * B[k x n]: the left operand at m=1 is the
+     * activation vector, not the weight matrix. Passing the weights there reads k*cols elements
+     * out of a rows-long buffer -- the first version of this did exactly that and segfaulted. */
+    const double cs = cpu_product(x.data(), A.data(), yt.data(), 1, cols, rows, 2);
+
+    float *dA, *dx, *dy; const size_t bytes = A.size() * 4;
+    cudaMalloc(&dA, bytes); cudaMalloc(&dx, x.size() * 4); cudaMalloc(&dy, yt.size() * 4);
+    cudaMemcpy(dA, A.data(), bytes, cudaMemcpyHostToDevice);
+    cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+
+    const int n4 = cols / 4;
+    const int threads = 256, blocks = (n4 + threads - 1) / threads;
+    gemv4_k<<<blocks, threads>>>((const float4 *)dA, dx, (float4 *)dy, rows, n4);
+    cudaDeviceSynchronize();
+    {
+        const cudaError_t le = cudaGetLastError();
+        if (le != cudaSuccess) { printf("gemv launch failed (blocks=%d n4=%d): %s\n", blocks, n4, cudaGetErrorString(le)); return 2; }
+    }
+    double gs = 1e30;
+    for (int r = 0; r < 5; r++) {
+        cudaEvent_t a0, a1; cudaEventCreate(&a0); cudaEventCreate(&a1);
+        cudaEventRecord(a0);
+        gemv4_k<<<blocks, threads>>>((const float4 *)dA, dx, (float4 *)dy, rows, n4);
+        cudaEventRecord(a1); cudaEventSynchronize(a1);
+        float ms = 0; cudaEventElapsedTime(&ms, a0, a1);
+        gs = std::min(gs, (double)ms / 1000.0);
+        cudaEventDestroy(a0); cudaEventDestroy(a1);
+    }
+    cudaMemcpy(yg.data(), dy, yt.size() * 4, cudaMemcpyDeviceToHost);
+    const double rel = rel_err(yt, yg);
+
+    /* the tiled GEMM on the same product, for the comparison that matters */
+    const cfg_t gc = CFGS[0];
+    const int t_m = (1 + gc.bm - 1) / gc.bm, t_n = (cols + gc.bn - 1) / gc.bn;
+    dim3 block(gc.bn / gc.tn, gc.bm / gc.tm);
+    float *dC; cudaMalloc(&dC, yt.size() * 4);
+    /* the tiled kernel wants C = A[m x k] * B[k x n] too: the activation is A, the weights are B */
+    launch(gc, 0, dim3(t_m * t_n), block, dx, dA, dC, 1, cols, rows, t_n);
+    cudaDeviceSynchronize();
+    {
+        const cudaError_t le = cudaGetLastError();
+        if (le != cudaSuccess) { printf("tiled launch failed: %s\n", cudaGetErrorString(le)); return 2; }
+    }
+    double ts = 1e30;
+    for (int r = 0; r < 5; r++) {
+        cudaEvent_t a0, a1; cudaEventCreate(&a0); cudaEventCreate(&a1);
+        cudaEventRecord(a0);
+        launch(gc, 0, dim3(t_m * t_n), block, dx, dA, dC, 1, cols, rows, t_n);
+        cudaEventRecord(a1); cudaEventSynchronize(a1);
+        float ms = 0; cudaEventElapsedTime(&ms, a0, a1);
+        ts = std::min(ts, (double)ms / 1000.0);
+        cudaEventDestroy(a0); cudaEventDestroy(a1);
+    }
+
+    const double gb = bytes / 1e9;
+    printf("gemv %d x %d (one token, %.1f MB of weights)\n", rows, cols, gb * 1e3);
+    printf("  CPU tiled     %8.3f ms  %6.1f GB/s  %6.1f GFLOPS\n", cs * 1e3, gb / cs, 2.0 * rows * cols / cs / 1e9);
+    printf("  GPU tiled     %8.3f ms  %6.1f GB/s  %6.1f GFLOPS\n", ts * 1e3, gb / ts, 2.0 * rows * cols / ts / 1e9);
+    printf("  GPU gemv4     %8.3f ms  %6.1f GB/s  %6.1f GFLOPS   %.2fx vs GPU tiled, %.1fx vs CPU   rel=%.1e\n",
+           gs * 1e3, gb / gs, 2.0 * rows * cols / gs / 1e9, ts / gs, cs / gs, rel);
+    cudaFree(dA); cudaFree(dx); cudaFree(dy); cudaFree(dC);
+    return (rel < 2e-4) ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     const char *mode = (argc > 1) ? argv[1] : "sweep";
@@ -600,9 +688,10 @@ int main(int argc, char **argv)
     if (!strcmp(mode, "tandem")) return mode_tandem(size);
     if (!strcmp(mode, "overlap")) return mode_overlap(size, (argc > 3) ? atoi(argv[3]) : 256);
     if (!strcmp(mode, "shapes"))  return mode_shapes();
+    if (!strcmp(mode, "gemv"))    return mode_gemv(size, (argc > 3) ? atoi(argv[3]) : 2304);
     if (!strcmp(mode, "queue"))
         return mode_queue(size, (argc > 3) ? atoi(argv[3]) : 256,
                           (argc > 4) ? atoi(argv[4]) : 8, (argc > 5) ? atoi(argv[5]) : 16);
-    printf("usage: %s gate|sweep|tandem|overlap|shapes|queue [gpu_size] [cpu_size] [n_big] [n_small]\n", argv[0]);
+    printf("usage: %s gate|sweep|tandem|overlap|shapes|queue|gemv [gpu_size] [cpu_size] [n_big] [n_small]\n", argv[0]);
     return 1;
 }

@@ -151,3 +151,31 @@ So tandem pays in exactly two ways, and neither is "the CPU does a big share of 
 
 Both are worth having when the alternative is waiting; neither substitutes for making the GPU kernel
 faster, because on this box the card is 36x the CPU at its best (4539 vs 125 GFLOPS).
+
+## 5. At M=1 the right kernel is not a GEMM
+
+Every matvec in decode is M=1 (a token at a time), and the tiled kernel computes 128-row tiles with
+127 of them empty: it reads the whole weight matrix and then spends 128x the arithmetic on nothing.
+That is why the tiled version tops out at 66-82 GB/s while the card can stream far more -- it is
+instruction-bound, not bandwidth-bound, at exactly the shape the model spends its decode on.
+
+`tile_gpu gemv rows cols` puts a dedicated kernel beside it: threads walk the COLUMNS (so the row
+stream is coalesced), each owns four output columns through `float4`, and there is one pass over the
+weights. All three results verified against the CPU product (rel <= 4.6e-07).
+
+| product | CPU tiled | GPU tiled | GPU gemv4 | vs tiled | vs CPU | GB/s |
+|---|---|---|---|---|---|---|
+| 2304 x 2304 | 1.611 ms | 0.320 ms | **0.107 ms** | 2.98x | 15.0x | 197.8 |
+| 1152 x 2304 | 0.774 ms | 0.161 ms | **0.056 ms** | 2.87x | 13.8x | 189.3 |
+| 2304 x 201024 (LM head) | 163.558 ms | 22.584 ms | **6.524 ms** | 3.46x | 25.1x | 284.0 |
+
+The tiled kernel and the GEMV read the same bytes; the 3x is arithmetic the tiled kernel does and
+throws away. At the shape that dominates decode, tile size is not a tuning parameter to search --
+it is the wrong decomposition.
+
+**Two bugs I made here, both worth keeping.** The first version passed the weight matrix where the
+kernel's `A` operand belongs (`C = A[m x k] * B[k x n]` at m=1 means the activation is `A`), which
+segfaulted on one shape and silently ran a wrong kernel on another. The second version did not check
+`cudaGetLastError()` and reported the resulting no-op launch as `GPU tiled 0.000 ms, inf GB/s` --
+a timer that reads zero is an error, never a fast kernel. Both launches now check their error and
+the operand order is written out where it bites.
