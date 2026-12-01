@@ -13,6 +13,11 @@ GFLOPS and its spread.
 
 ## Measurement protocol
 
+The rules behind every number here — pinning, interleaving, gate-before-benchmark, and the seven
+refuted ideas they caught — are written up in **[docs/METHOD.md](docs/METHOD.md)**. Short version:
+all numbers are pinned to the eight physical P-cores and comparisons are always interleaved inside
+the same measurement window.
+
 Every number below is measured **pinned to the 8 performance cores** (`taskset -c 0,2,4,6,8,10,12,14`),
 best of three, single run per point.
 
