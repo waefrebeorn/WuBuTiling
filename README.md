@@ -233,7 +233,8 @@ software prefetch (370.5 vs 373.3 median, inside noise) and vectorising the B-pa
 
 ```
 make                # builds build/tile_sweep and build/test_tiling
-make test           # 487 checks: every config vs an untiled reference, both orders
+make test           # 4342 checks: every config vs an untiled reference, both orders,
+                    # at the tile sizes the sweep uses and on square AND rectangular shapes
 make sweep          # the 512³ table
 ./build/tile_sweep 1024        # ~5 min for all 200 configurations
 ./build/tile_sweep 1024 csv    # machine-readable
@@ -243,6 +244,17 @@ The test is the part that matters: it compares each configuration against an unt
 product and asserts each traversal visits the tile grid exactly once and covers the same tile
 set as the other order. A traversal that double-visits one tile and skips another still produces
 plausible numbers on random data, which is why both a value check and a coverage check exist.
+
+**Coverage is not correctness, and the difference cost this repo its MICRO+Z numbers.** The visit
+check passed for a year while the Z variant of the MICRO nest computed the top half of every tile
+and left the rest of C at exactly zero -- it derived its row origin and tile height from a 64-row
+constant belonging to the other nest instead of `cfg.mt`. Every Z timing from that path was half
+the product, so it read roughly twice the GFLOPS of a correct kernel (160.9 vs 81.2 at 1024^3).
+Fixed, Z is not faster than row-major: 81.2 vs 81.0. The suite now gates the *numbers* of every loop
+variant at real tile sizes, on square and rectangular shapes. See [docs/GPU-TANDEM.md](docs/GPU-TANDEM.md)
+for the tables, and for what a GPU adds: 4036 GFLOPS at 2048^3, a tandem split that loses (the card
+is 27x the CPU, so the best split is 100 % GPU), and an overlap of independent products that wins
+1.5-1.75x because the CPU half hides behind GPU time.
 
 ## What is not claimed
 

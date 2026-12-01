@@ -16,10 +16,20 @@
  * benchmark that lies about its own memory traffic.
  */
 #include "wubu_tiling.h"
+#include "wubu_internal.h"
 
 #if defined(__AVX2__)
 
 #include <immintrin.h>
+
+/* Bind each unrolled body to the shape the tiling layer derives from. If someone changes an unroll
+ * here without touching wubu_internal.h, this stops the build rather than silently computing a
+ * different rectangle than the packer laid out. */
+_Static_assert(WUBU_MR_8x8 == 8,   "8x8 kernel unrolls 8 rows");
+_Static_assert(WUBU_NR_8x8 == 8,   "8x8 kernel uses one ymm of columns");
+_Static_assert(WUBU_MR_12x8 == 12, "12x8 kernel unrolls 12 rows");
+_Static_assert(WUBU_MR_6x16 == 6,  "6x16 kernel unrolls 6 rows");
+_Static_assert(WUBU_NR_6x16 == 16, "6x16 kernel uses two ymm of columns");
 
 void wubu_kernel_8x8(int M, int N, int K, const float *restrict a,
                      const float *restrict b, float *restrict c,

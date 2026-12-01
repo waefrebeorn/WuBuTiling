@@ -42,6 +42,39 @@ wubu_tiling *wubu_tiling_new(int m, int n, int k, const wubu_tile_cfg *cfg)
     return t;
 }
 
+/* Rows of a tile handed to the microkernel in one call. This is a cache decision (one tile's C
+ * block should stay resident across the k slices), not a structural one: it only subdivides a tile,
+ * so no value of it can change which elements are computed. */
+enum { WUBU_MICRO_STRIP_ROWS = 64 };
+
+/* Cache-oblivious recursion stops at a leaf this wide, in elements. It is a base-case convenience,
+ * not a tuned block: the hierarchy above it does the blocking. Named so it stops being a bare 16 in
+ * the middle of a recursion. */
+enum { WUBU_RECURSIVE_LEAF = 16 };
+
+/* One row per packed loop variant: shape and entry point together, derived from wubu_internal.h.
+ * Selecting a variant is a table lookup, so no branch can drift from the shape it claims. */
+typedef struct {
+    int          mr;   /* rows of C this kernel accumulates per pass */
+    int          nr;   /* columns of C, one or two vector registers wide */
+    int          mt;   /* does this variant spread its row strips over threads? */
+    wubu_pack_fn fn;
+} wubu_packed_desc;
+
+static const wubu_packed_desc PACKED_BY_LOOP[] = {
+    [WUBU_LOOP_PACKED]      = { WUBU_MR_8x8,  WUBU_NR_8x8,  0, wubu_kernel_8x8_packed  },
+    [WUBU_LOOP_PACKED_MT]   = { WUBU_MR_8x8,  WUBU_NR_8x8,  1, wubu_kernel_8x8_packed  },
+    [WUBU_LOOP_PACKED12]    = { WUBU_MR_12x8, WUBU_NR_12x8, 0, wubu_kernel_12x8_packed },
+    [WUBU_LOOP_PACKED12_MT] = { WUBU_MR_12x8, WUBU_NR_12x8, 1, wubu_kernel_12x8_packed },
+    [WUBU_LOOP_PACKED6_MT]  = { WUBU_MR_6x16, WUBU_NR_6x16, 1, wubu_kernel_6x16_packed },
+};
+
+static int loop_is_packed(wubu_loop_order l)
+{
+    return l == WUBU_LOOP_PACKED || l == WUBU_LOOP_PACKED_MT || l == WUBU_LOOP_PACKED12 ||
+           l == WUBU_LOOP_PACKED12_MT || l == WUBU_LOOP_PACKED6_MT;
+}
+
 void wubu_tiling_free(wubu_tiling *t) { free(t); }
 
 int wubu_tiling_tile_count(const wubu_tiling *t) { return t ? t->tm * t->tn : 0; }
@@ -143,9 +176,7 @@ int wubu_tiling_run(wubu_tiling *t, const float *a, const float *b, float *c)
 
     memset(c, 0, (size_t)M * N * sizeof(float));
 
-    if (t->cfg.loop == WUBU_LOOP_PACKED || t->cfg.loop == WUBU_LOOP_PACKED_MT ||
-        t->cfg.loop == WUBU_LOOP_PACKED12 || t->cfg.loop == WUBU_LOOP_PACKED12_MT ||
-        t->cfg.loop == WUBU_LOOP_PACKED6_MT) {
+    if (loop_is_packed(t->cfg.loop)) {
         /* BLIS-shaped nest: jc -> pc -> ic. A column panel of B is packed for one k slice and
          * stays resident while every 8-row strip of A streams through it. Two earlier shapes
          * were measured and both lost: i-outer/j-inner re-read all of B per A strip (0.58-0.81x
@@ -156,12 +187,10 @@ int wubu_tiling_run(wubu_tiling *t, const float *a, const float *b, float *c)
          * band of C rows, so no reduction and no false sharing beyond a row boundary. Each
          * thread gets its OWN A strip buffer -- sharing one would be a data race that still
          * produces plausible numbers most of the time, which is the worst kind of bug. */
+        const wubu_packed_desc *kd = &PACKED_BY_LOOP[t->cfg.loop];
         const int ldb = nt, kc = kt;
-        const int wide = (t->cfg.loop == WUBU_LOOP_PACKED12 || t->cfg.loop == WUBU_LOOP_PACKED12_MT);
-        const int six = (t->cfg.loop == WUBU_LOOP_PACKED6_MT);
-        const int strip = six ? 6 : (wide ? 12 : 8);
-        const int mt_on = (t->cfg.loop == WUBU_LOOP_PACKED_MT || t->cfg.loop == WUBU_LOOP_PACKED12_MT ||
-                           t->cfg.loop == WUBU_LOOP_PACKED6_MT);
+        const int strip = kd->mr;      /* from the kernel's published shape, never restated here */
+        const int mt_on = kd->mt;
         int nthreads = 1;
 #if defined(_OPENMP)
         if (mt_on) {
@@ -230,12 +259,7 @@ int wubu_tiling_run(wubu_tiling *t, const float *a, const float *b, float *c)
                         for (int r = 0; r < strip; r++)
                             ap[(size_t)p * strip + r] =
                                 (r < nrows) ? a[(size_t)(i0 + r) * K + k0 + p] : 0.0f;
-                    if (six)
-                        wubu_kernel_6x16_packed(N, this_kc, ldb, ap, bp, c, i0, i1, j0, width);
-                    else if (wide)
-                        wubu_kernel_12x8_packed(N, this_kc, ldb, ap, bp, c, i0, i1, j0, width);
-                    else
-                        wubu_kernel_8x8_packed(N, this_kc, ldb, ap, bp, c, i0, i1, j0, width);
+                    kd->fn(N, this_kc, ldb, ap, bp, c, i0, i1, j0, width);
                 }
             }
         }
@@ -245,33 +269,29 @@ int wubu_tiling_run(wubu_tiling *t, const float *a, const float *b, float *c)
     }
 
     if (t->cfg.loop == WUBU_LOOP_MICRO) {
-        /* jc -> kc -> ic: the C block for one (row strip, column panel) is reused across every
-         * k slice, so C stays resident while A and B stream. Row strips are wider than the
-         * microkernel's 8 rows so the kernel does several register blocks per call. */
-        const int mstep = 64;
-        if (t->cfg.order == WUBU_ORDER_Z) {
-            /* Same tiles, walked in Z order: finish one tile's whole k range before moving on,
-             * so the next tile is the one the curve placed next to it. This is the only
-             * configuration in the repo where the traversal gets a compute-bound kernel. */
-            for (int idx = 0; idx < total; idx++) {
-                const int i0 = rows[idx] * mstep;
-                const int j0 = cols[idx] * nt;
-                const int i1 = (i0 + mstep <= M) ? i0 + mstep : M;
-                const int j1 = (j0 + nt <= N) ? j0 + nt : N;
-                for (int k0 = 0; k0 < K; k0 += kt) {
-                    const int k1 = (k0 + kt <= K) ? k0 + kt : K;
-                    wubu_kernel_8x8(M, N, K, a, b, c, i0, i1, j0, j1, k0, k1);
-                }
-            }
-        } else {
-            for (int j0 = 0; j0 < N; j0 += nt) {
-                const int j1 = (j0 + nt <= N) ? j0 + nt : N;
-                for (int k0 = 0; k0 < K; k0 += kt) {
-                    const int k1 = (k0 + kt <= K) ? k0 + kt : K;
-                    for (int i0 = 0; i0 < M; i0 += mstep) {
-                        const int i1 = (i0 + mstep <= M) ? i0 + mstep : M;
-                        wubu_kernel_8x8(M, N, K, a, b, c, i0, i1, j0, j1, k0, k1);
-                    }
+        /* ONE nest, both orders.
+         *
+         * The traversal supplies only the tile sequence; row-major is the identity sequence, Z is the
+         * quadtree one. Everything else -- tile extent, k slicing, the inner strip -- is shared, so a
+         * difference between the two measures the traversal and nothing else. The previous shape had
+         * two hand-written nests that disagreed: the Z nest took its row origin AND its tile height
+         * from a stray 64-row constant instead of cfg.mt, computed the top half of every tile and
+         * left the rest of C at zero, while still passing a test that only checked tile visits.
+         *
+         * The strip is an inner decomposition of a tile whose only job is keeping one tile's C block
+         * resident. It is derived, and the loop runs to i1 by construction, so it cannot lose rows:
+         * the class of bug above is unrepresentable here rather than merely absent. */
+        const int strip = (WUBU_MICRO_STRIP_ROWS < mt) ? WUBU_MICRO_STRIP_ROWS : mt;
+        for (int idx = 0; idx < total; idx++) {
+            const int i0 = rows[idx] * mt;
+            const int j0 = cols[idx] * nt;
+            const int i1 = (i0 + mt <= M) ? i0 + mt : M;
+            const int j1 = (j0 + nt <= N) ? j0 + nt : N;
+            for (int k0 = 0; k0 < K; k0 += kt) {
+                const int k1 = (k0 + kt <= K) ? k0 + kt : K;
+                for (int ii = i0; ii < i1; ii += strip) {
+                    const int ie = (ii + strip <= i1) ? ii + strip : i1;
+                    wubu_kernel_8x8(M, N, K, a, b, c, ii, ie, j0, j1, k0, k1);
                 }
             }
         }
@@ -280,7 +300,7 @@ int wubu_tiling_run(wubu_tiling *t, const float *a, const float *b, float *c)
     }
 
     if (t->cfg.loop == WUBU_LOOP_RECURSIVE) {
-        const int leaf = (mt > 0) ? mt : 16;
+        const int leaf = (mt > 0) ? mt : WUBU_RECURSIVE_LEAF;
         rec_gemm(a, b, c, M, N, K, 0, M, 0, N, 0, K, leaf);
         free(rows); free(cols);
         return 0;

@@ -1,0 +1,102 @@
+# GPU, tandem, and a half-product bug that changed the conclusion
+
+This documents three things that were measured rather than assumed: what the tiling sweep does on a
+GPU, what a CPU+GPU tandem split actually returns, and the defect that the exercise uncovered in the
+CPU path itself.
+
+## 1. Z order was computing half the product
+
+The MICRO path had two hand-written tile walks. The row-major one looped
+`j panel -> k slice -> 64-row strip`; the Z one looped `tile -> k slice -> kernel`. The Z walk built
+its tile grid from `cfg.mt` (128 in every sweep) but then took **both its row origin and its tile
+height from the 64-row constant that belonged to the other nest**:
+
+```c
+const int i0 = rows[idx] * mstep;                  /* mstep = 64, tiles are mt = 128 tall */
+const int i1 = (i0 + mstep <= M) ? i0 + mstep : M; /* so each tile covers its top half only */
+```
+
+For a 512x512 product with `mt=128` that computes rows 0..255 and leaves the other half of C at
+exactly zero. Measured on the pre-fix build: `zero-cells = 131072/262144`, `rel = 9.92e-01` against
+the reference product -- for every Z configuration at every shape, square or rectangular.
+
+**Why the suite passed.** `tests/test_tiling.c` checked that Z visits every tile exactly once, and
+compares the visited tile *set* with row-major's. It never compared a Z result against a reference
+product. Tile coverage is a property of the walk; correctness is a property of the product, and the
+walk can be perfect while the product is half missing. 4327 checks passed over a broken path.
+
+**What it did to the numbers.** The old Z path finished in about half the time because it did about
+half the work, so it measured about twice the GFLOPS of a correct kernel:
+
+| config (1024^3, pinned to 8 P-cores) | old | new | note |
+|---|---|---|---|
+| mt=128 nt=128 kt=16 row micro | 74.5 | **81.0** | +8.7 % |
+| mt=128 nt=128 kt=64 row micro | 89.5 | **90.8** | +1.5 % |
+| mt=128 nt=128 kt=16 **z** micro | 160.9 | **81.2** | the old figure was half the product |
+| mt=128 nt=128 kt=64 **z** micro | 179.4 | **91.3** | ditto |
+
+Corrected, **Z order is not faster than row-major. It is the same 81.0-91.3 GFLOPS.** The apparent
+advantage in every earlier Z row of this repo's tables was the half-product, not locality. That is a
+negative result for the repo's central idea, and it is the honest one.
+
+The fix removed the duplicate nest instead of patching a constant: both orders now run through one
+loop, the traversal contributes only the tile sequence (row-major is the identity sequence), and the
+strip is an *inner subdivision* of a tile that runs to `i1` by construction. The bug class is
+unrepresentable rather than merely absent.
+
+## 2. The GPU sweep
+
+`tools/tile_gpu.cu`, 6 block shapes x 2 orders, gated against `wubu_tiling_reference` (29/29 shapes
+matched, rel < 2e-4). RTX 5050 Laptop, 20 SMs.
+
+| size | best config | GFLOPS |
+|---|---|---|
+| 1024^3 | 128x128x32 8x8, row | 3754 |
+| 2048^3 | 128x128x32 8x8, row | **4036** |
+
+Order on the GPU: row 4036 vs Z 3901 at 2048^3 (-3.4 %), 3748 vs 3731 at 1024^3. The hardware
+scheduler reorders blocks regardless of launch order, so the curve has little left to influence --
+consistent with the corrected CPU result. The traversal is not a tuning parameter on either device.
+
+## 3. Tandem: splitting one product loses, overlapping two products wins
+
+**Splitting one GEMM by rows** (2048^3, CPU pinned to 8 P-cores, both halves verified against a
+CPU-only product):
+
+| cpu rows | cpu ms | gpu ms | wall ms | GFLOPS |
+|---|---|---|---|---|
+| 0 | 0.0 | 3.8 | **3.8** | **4477** |
+| 256 | 14.2 | 3.4 | 14.5 | 1186 |
+| 512 | 27.9 | 2.9 | 28.1 | 611 |
+| 1024 | 55.7 | 2.1 | 55.9 | 307 |
+| 2048 | 109.1 | 0.0 | 109.2 | 157 |
+
+Wall time is the maximum of the two halves, so when one device is 27x faster the optimum split is
+100 % of it. The theoretical ceiling for a split is `1/(1 + t_gpu/t_cpu)` = **~3.6 %**, and no split
+measured better than zero. A tandem split is not a speedup; it is a way to use a second device when
+the first cannot hold the work.
+
+**Overlapping two independent products** is where the CPU is free:
+
+| workload | sequential | concurrent | gain |
+|---|---|---|---|
+| GPU 2048^3 + CPU 512^3 | 7.591 ms | 4.327 ms | **1.75x** |
+| GPU 2048^3 + CPU 576^3 | 7.446 ms | 4.322 ms | **1.72x** |
+| GPU 1024^3 + CPU 384^3 | 1.758 ms | 1.152 ms | **1.53x** |
+
+Both halves verified bit-identical to their solo products (CPU `rel=0.0`, GPU `rel=0.0`) -- concurrency
+changed the clock, not the arithmetic. This is the regime that matters for a model spread across
+devices: dense work host-side while experts run on the card, where the CPU's share hides entirely
+behind GPU time. It is also why a first attempt read 2.30x: the sequential timer included CUDA module
+load. Warm-up is not work; charging start-up to one arm of a comparison invents a win.
+
+## Rules this added
+
+1. **Test the numbers, not the visits.** A traversal can visit every tile once and still compute half
+   the product. Every loop variant now gates against a reference product at real tile sizes.
+2. **One nest per question.** Two hand-written nests are two places for a shape to drift. The order
+   supplies a sequence; everything else is shared.
+3. **Derive shapes from one published source.** Kernel row/column blocks live in `wubu_internal.h`,
+   and each kernel binds its unroll to them with `_Static_assert`, so a mismatch fails the build
+   instead of producing a plausible wrong answer.
+4. **A split is bounded by the slower half; overlap is bounded by the faster one.**

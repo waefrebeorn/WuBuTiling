@@ -97,3 +97,29 @@ pairs with the window stated. A single number with no window is a claim about th
 The repository's own headline result is that its central idea measured as zero while its
 configuration measured as +48 %. That is only credible because every gain here is attached to a
 gate, a pinning setup, an interleaved comparison, and a recorded refutation of the alternative.
+
+## 8. A coverage test is not a correctness test
+
+The MICRO+Z nest passed "visits every tile exactly once and the same tile set as row-major" while
+computing the top half of every tile and leaving the rest of C at zero. It had taken its row origin
+and tile height from a 64-row constant that belonged to the other nest instead of `cfg.mt`. The visit
+check was true and irrelevant: a walk can be perfect and the product half missing.
+
+Gate the numbers at the sizes the sweep uses, on square and rectangular shapes, and do it for every
+loop variant rather than the one you were editing.
+
+## 9. Two copies of a loop are two places for a shape to drift
+
+The bug above existed because the row-major and Z walks were separate hand-written nests that
+disagreed about what a tile was. One nest, with the traversal contributing only the tile sequence,
+makes the class unrepresentable. Where a shape must be restated (a kernel's register block), publish
+it once in `wubu_internal.h` and bind the kernel to it with `_Static_assert` so a mismatch is a build
+failure and not a plausible-looking number.
+
+## 10. A split is bounded by the slower half; overlap is bounded by the faster one
+
+Splitting one product across CPU and GPU cannot beat the faster device: wall time is the max of the
+halves. With a card 27x the CPU the best split is 100 % GPU and the ceiling for any split is ~3.6 %.
+Giving the two devices *different* products at the same time is where the CPU becomes free --
+1.5-1.75x measured, both halves bit-identical. Also: warm up before timing. A first attempt showed
+2.30x because the sequential arm carried CUDA module load.

@@ -125,6 +125,48 @@ int main(void)
         wubu_tiling_free(tr); wubu_tiling_free(tz);
     }
 
+    /* Z order must compute the SAME PRODUCT as row-major, at the tile sizes the sweep actually
+     * uses. The coverage check above only proves each tile is visited once; it says nothing about
+     * whether the visited tile covers the rows it claims. The MICRO+Z path once took its row origin
+     * and its tile height from the kernel's 64-row inner strip instead of the grid's mt, so with
+     * mt=128 it silently computed the top half of every tile and left the rest of C zero -- and the
+     * coverage check still passed. Numbers, not visits. */
+    {
+        const int shapes[][3] = { {512,512,512}, {128,512,512}, {512,128,512}, {256,384,512}, {1024,256,512} };
+        const wubu_loop_order loops[] = { WUBU_LOOP_MICRO, WUBU_LOOP_PACKED_MT, WUBU_LOOP_PACKED6_MT };
+        for (size_t si = 0; si < sizeof(shapes)/sizeof(shapes[0]); si++) {
+            const int m = shapes[si][0], n = shapes[si][1], k = shapes[si][2];
+            float *a = (float *)malloc((size_t)m * k * sizeof(float));
+            float *b = (float *)malloc((size_t)k * n * sizeof(float));
+            float *ref = (float *)malloc((size_t)m * n * sizeof(float));
+            float *got = (float *)malloc((size_t)m * n * sizeof(float));
+            unsigned st = 12345u;
+            for (long i = 0; i < (long)m * k; i++) { st = st * 1664525u + 1013904223u; a[i] = (float)((int)((st >> 8) % 2001) - 1000) / 1000.0f; }
+            for (long i = 0; i < (long)k * n; i++) { st = st * 1664525u + 1013904223u; b[i] = (float)((int)((st >> 8) % 2001) - 1000) / 1000.0f; }
+            wubu_tiling_reference(m, n, k, a, b, ref);
+            for (size_t li = 0; li < sizeof(loops)/sizeof(loops[0]); li++) {
+                wubu_tile_cfg cfg = { 128, 128, 16, WUBU_ORDER_Z, loops[li] };
+                wubu_tiling *t = wubu_tiling_new(m, n, k, &cfg);
+                if (!t) continue;
+                memset(got, 0, (size_t)m * n * sizeof(float));
+                wubu_tiling_run(t, a, b, got);
+                wubu_tiling_free(t);
+                double worst = 0.0, scale = 1e-30;
+                long zeros = 0;
+                for (long i = 0; i < (long)m * n; i++) {
+                    worst = fmax(worst, fabs((double)ref[i] - (double)got[i]));
+                    scale = fmax(scale, fabs((double)ref[i]));
+                    if (got[i] == 0.0f) zeros++;
+                }
+                char msg[192];
+                snprintf(msg, sizeof msg, "Z order computes the whole product: %dx%dx%d loop=%d (rel %.1e, %ld zero cells)",
+                         m, n, k, (int)loops[li], worst / scale, zeros);
+                CHECK(worst / scale < 2e-4 && zeros == 0, msg);
+            }
+            free(a); free(b); free(ref); free(got);
+        }
+    }
+
     /* invalid configurations are refused, not silently accepted */
     {
         wubu_tile_cfg bad = { 0, 16, 16, WUBU_ORDER_ROW, WUBU_LOOP_K_OUTER };
